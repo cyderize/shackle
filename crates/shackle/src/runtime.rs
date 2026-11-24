@@ -167,7 +167,11 @@ fn convert_nonopt(value: &Value, ty: &Type) -> Result<RuntimeValue, WriteError> 
 }
 
 impl Program {
-	pub(crate) fn render_nanozinc(&self) -> Result<String, WriteError> {
+	pub(crate) fn bind_runtime_inputs(
+		&self,
+		ir: &shackle_ir::Program,
+		interpreter: &mut Interpreter<'_>,
+	) -> Result<(), WriteError> {
 		let mut missing: Vec<String> = self
 			.input_types
 			.iter()
@@ -188,8 +192,6 @@ impl Program {
 				.collect();
 			return Err(crate::Error::try_from(errors).unwrap().into());
 		}
-		let ir = shackle_ir::Program::lower_from_mir(&self.db);
-		let mut interpreter = Interpreter::new(&ir);
 		for input in ir.inputs() {
 			let name = input.name();
 			let val = if let Some(ty) = self.input_types.get(name) {
@@ -227,6 +229,13 @@ impl Program {
 				.set_input(name, val)
 				.map_err(|e| WriteError::Unsupported(e.to_string()))?;
 		}
+		Ok(())
+	}
+
+	pub(crate) fn render_nanozinc(&self) -> Result<String, WriteError> {
+		let ir = shackle_ir::Program::lower_from_mir(&self.db);
+		let mut interpreter = Interpreter::new(&ir);
+		self.bind_runtime_inputs(&ir, &mut interpreter)?;
 		interpreter.run().map_err(|err| {
 			let mut message = err.to_string();
 			for location in &err.stack_trace {

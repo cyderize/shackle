@@ -7,6 +7,9 @@ description = "Command-line interface for Shackle"
 name = "shackle-cli"
 version = "0.1.0"
 
+[features]
+fznso = ["shackle/fznso"]
+
 [[bin]]
 name = "shackle"
 path = "src/main.rs"

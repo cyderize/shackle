@@ -81,6 +81,17 @@ pub enum InputBindingError {
 	ExecutionStarted,
 }
 
+/// Failure to bind an interpreter output.
+#[derive(Error, Debug, PartialEq, Eq, Clone)]
+pub enum OutputBindingError {
+	/// No output variable has this name.
+	#[error("Unknown output: {0}")]
+	UnknownOutput(String),
+	/// Output value error
+	#[error("Output value error")]
+	ValueError(#[from] ValueError),
+}
+
 /// An owned source location in a runtime stack trace.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeLocation {

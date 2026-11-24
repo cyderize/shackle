@@ -39,7 +39,6 @@ use varlen::{
 	prelude::{ArrayInitializer, FromIterPrefix},
 };
 
-use crate::value::seq::{Pairs, SeqViewInner};
 pub use crate::value::{
 	bool_var::{BoolVar, BoolVarRef},
 	float_var::{FloatVar, FloatVarRef},
@@ -50,6 +49,10 @@ pub use crate::value::{
 	set::{
 		FLOAT_SET_EMPTY, FLOAT_SET_INF, FloatSetView, INT_SET_EMPTY, INT_SET_INF, IntSetView, Set,
 	},
+};
+use crate::{
+	error::ValueError,
+	value::seq::{Pairs, SeqViewInner},
 };
 
 #[bitsize(2)]
@@ -469,6 +472,29 @@ impl Value {
 			panic!("expected value to be a string literal")
 		};
 		s
+	}
+
+	/// Fix the value of a variable, if it is fixed.
+	pub fn fix(&self) -> Result<Value, ValueError> {
+		match self.deref() {
+			DataView::BoolVar(v) => return v.fix(),
+			DataView::IntVar(v) => return v.fix(),
+			DataView::FloatVar(v) => return v.fix(),
+			DataView::IntSetVar(v) => return v.fix(),
+			DataView::Seq(s) => {
+				return Ok(
+					Value::from_iter(
+						s.iter()
+							.cloned()
+							.map(|v| v.fix())
+							.collect::<Result<Vec<_>, _>>()?,
+					)
+					.with_dim(s.dims_iter()),
+				);
+			}
+			_ => (),
+		}
+		Ok(self.clone())
 	}
 }
 

@@ -43,6 +43,8 @@ pub struct Program {
 	pub global_slot_count: usize,
 	/// External inputs in deterministic order.
 	pub inputs: Vec<Input>,
+	/// Solution output
+	pub outputs: Vec<Output>,
 	/// The functions
 	pub functions: Arena<Function>,
 	/// The annotations
@@ -61,6 +63,15 @@ pub struct Input {
 	/// External input name.
 	pub name: String,
 	/// Absolute global slot used by the input.
+	pub slot: SlotId,
+}
+
+/// A named output and its global slot.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct Output {
+	/// Output variable name.
+	pub name: String,
+	/// Absolute global slot used by the output.
 	pub slot: SlotId,
 }
 

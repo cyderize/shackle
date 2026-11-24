@@ -306,7 +306,7 @@ impl NanoZinc {
 						writeln!(&mut constraints).unwrap();
 					}
 					writeln!(&mut constraints, "% defining group {group_id}").unwrap();
-					for constraint in defining_constraints.iter() {
+					for constraint in defining_constraints.constraints() {
 						writeln!(
 							&mut constraints,
 							"constraint {}({}){};",
@@ -314,7 +314,7 @@ impl NanoZinc {
 							constraint
 								.arguments
 								.iter()
-								.map(|arg| self.print_value(program, arg.to_value()))
+								.map(|arg| self.print_value(program, arg.clone()))
 								.collect::<Vec<_>>()
 								.join(", "),
 							constraint
@@ -322,7 +322,7 @@ impl NanoZinc {
 								.iter()
 								.map(|ann| format!(
 									" :: {}",
-									self.print_value(program, ann.to_value())
+									self.print_value(program, ann.clone())
 								))
 								.collect::<Vec<_>>()
 								.join("")
@@ -503,6 +503,46 @@ impl<T: IntoIterator<Item = DefiningConstraint>> From<T> for DefiningConstraints
 }
 
 impl DefiningConstraints {
+	/// Materialise the constraints in this shared definition group.
+	///
+	/// Each constraint owns its arguments and annotations, including strong
+	/// references to defined variables, and can outlive this handle. The handle
+	/// retains the group while iterating, so dormant outputs can be revived.
+	/// A default handle yields no constraints.
+	///
+	/// Release variable guards before iterating: materialising an argument may
+	/// lock the same variable to upgrade a weak reference.
+	pub fn constraints(&self) -> impl Iterator<Item = Constraint<Value>> + '_ {
+		self.iter().map(|constraint| Constraint {
+			function: constraint.function,
+			arguments: constraint
+				.arguments
+				.iter()
+				.map(DefiningConstraintArgument::to_value)
+				.collect(),
+			annotations: constraint
+				.annotations
+				.iter()
+				.map(DefiningConstraintArgument::to_value)
+				.collect(),
+		})
+	}
+
+	/// Whether both handles refer to the same allocated definition group.
+	///
+	/// Unlike structural equality, this distinguishes separately allocated groups
+	/// with identical constraints. Returns false if either handle has no group.
+	pub fn same_group(&self, other: &Self) -> bool {
+		let identity = |handle: &Self| {
+			handle
+				.constraints
+				.as_ref()
+				.map(Arc::as_ptr)
+				.or_else(|| handle.weak.as_ref().map(Weak::as_ptr))
+		};
+		matches!((identity(self), identity(other)), (Some(a), Some(b)) if std::ptr::eq(a, b))
+	}
+
 	pub(crate) fn downgrade(&mut self) -> Option<Self> {
 		let strong = self.constraints.take()?;
 		self.weak = Some(Arc::downgrade(&strong));
@@ -538,6 +578,25 @@ impl DefiningConstraints {
 			.map(|arc| arc.constraints.iter())
 			.into_iter()
 			.flatten()
+	}
+}
+
+impl Value {
+	/// Retain this variable's shared defining constraints, releasing its lock
+	/// before returning. Returns none for non-variables or variables without a
+	/// definition group (including definitions that are still pending).
+	///
+	/// The handle keeps the group alive even after this value is dropped. Its
+	/// constraints can be traversed without holding a variable guard.
+	pub fn defining_constraints(&self) -> Option<DefiningConstraints> {
+		let definitions = match self.deref() {
+			DataView::BoolVar(v) => v.defining_constraints().clone(),
+			DataView::IntVar(v) => v.defining_constraints().clone(),
+			DataView::FloatVar(v) => v.defining_constraints().clone(),
+			DataView::IntSetVar(v) => v.defining_constraints().clone(),
+			_ => return None,
+		};
+		definitions.constraints.is_some().then_some(definitions)
 	}
 }
 
@@ -659,6 +718,99 @@ mod tests {
 	use expect_test::expect;
 
 	use super::*;
+
+	#[test]
+	fn definition_handles_preserve_group_identity() {
+		let mut model = NanoZinc::default();
+		let undefined = model.add_var_bool(false);
+		assert!(undefined.defining_constraints().is_none());
+		assert!(Value::from(1).defining_constraints().is_none());
+		let empty = DefiningConstraints::default();
+		assert_eq!(empty.constraints().count(), 0);
+		assert!(!empty.same_group(&empty));
+
+		model.push_pending();
+		let a = model.add_var_bool(true);
+		let b = model.add_var_bool(true);
+		assert!(a.defining_constraints().is_none());
+		model.pop_pending();
+		let group = a.defining_constraints().unwrap();
+		assert!(group.same_group(&b.defining_constraints().unwrap()));
+		assert!(group.same_group(&group.clone()));
+		assert!(!group.same_group(&empty));
+
+		model.push_pending();
+		let c = model.add_var_bool(true);
+		model.pop_pending();
+		let other = c.defining_constraints().unwrap();
+		assert_eq!(group, other, "empty groups have identical contents");
+		assert!(!group.same_group(&other));
+	}
+
+	#[test]
+	fn definition_handles_retain_all_variable_types_and_release_their_group() {
+		let mut model = NanoZinc::default();
+		model.push_pending();
+		let values = [
+			model.add_var_bool(true),
+			model.add_var_int(crate::value::INT_SET_INF.clone(), true),
+			model.add_var_float(crate::value::FLOAT_SET_INF.clone(), true),
+			model.add_var_set_of_int(crate::value::INT_SET_INF.clone(), true),
+		];
+		let weak: Vec<_> = values.iter().map(Value::downgrade).collect();
+		let function = shackle_ir::FunctionId::new(1);
+		model.add_constraint(function, values.iter().cloned(), []);
+		model.pop_pending();
+		assert!(model.items().all(|item| matches!(item, Item::Variable(_))));
+		let handles: Vec<_> = values
+			.iter()
+			.map(|value| value.defining_constraints().unwrap())
+			.collect();
+		assert!(handles.iter().all(|group| group.same_group(&handles[0])));
+		drop((values, model));
+		let constraints: Vec<_> = handles[0].constraints().collect();
+		assert_eq!(constraints.len(), 1);
+		assert_eq!(constraints[0].function, function);
+		for (argument, weak) in constraints[0].arguments.iter().zip(&weak) {
+			assert!(argument.same_identity(&weak.upgrade().unwrap()));
+		}
+		drop(constraints);
+		assert!(weak.iter().all(WeakValue::is_alive));
+		drop(handles);
+		assert!(weak.iter().all(|value| !value.is_alive()));
+	}
+
+	#[test]
+	fn materialised_definitions_own_nested_arguments_and_annotations() {
+		let mut model = NanoZinc::default();
+		model.push_pending();
+		let a = model.add_var_bool(true);
+		let b = model.add_var_bool(true);
+		let weak_a = a.downgrade();
+		let weak_b = b.downgrade();
+		let annotation_id = shackle_ir::AnnotationId::new(1);
+		let nested: Value = [Value::from_iter([b.clone()])].into_iter().collect();
+		let annotation = Value::new_annotation(annotation_id, [a.clone(), b.clone()]);
+		model.add_constraint(shackle_ir::FunctionId::new(1), [nested], [annotation]);
+		model.pop_pending();
+		let definitions = a.defining_constraints().unwrap();
+		drop((a, b, model));
+		let constraints: Vec<_> = definitions.constraints().collect();
+		drop(definitions);
+		let outer = constraints[0].arguments[0].as_seq();
+		let inner = outer.iter().next().unwrap().as_seq();
+		let nested_b = inner.iter().next().unwrap();
+		assert!(nested_b.same_identity(&weak_b.upgrade().unwrap()));
+		let DataView::Annotation(annotation) = constraints[0].annotations[0].deref() else {
+			panic!("expected annotation");
+		};
+		assert_eq!(annotation.annotation, annotation_id);
+		assert!(annotation.arguments[0].same_identity(&weak_a.upgrade().unwrap()));
+		assert!(annotation.arguments[1].same_identity(nested_b));
+		drop(constraints);
+		assert!(!weak_a.is_alive());
+		assert!(!weak_b.is_alive());
+	}
 
 	#[test]
 	fn defining_constraint_sequences_are_one_based_and_one_dimensional() {

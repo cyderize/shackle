@@ -5,6 +5,8 @@
 #![warn(variant_size_differences)]
 
 mod data;
+#[cfg(all(feature = "fznso", not(target_family = "wasm")))]
+mod fznso;
 mod legacy;
 mod runtime;
 pub use runtime::WriteError;
@@ -193,6 +195,8 @@ pub struct Solver {
 	// TODO: actual information (Load from solver configurations)
 	/// Identifier of the solver
 	ident: String,
+	#[cfg(all(feature = "fznso", not(target_family = "wasm")))]
+	library: Option<Arc<::fznso::Library>>,
 }
 
 impl Solver {
@@ -200,6 +204,26 @@ impl Solver {
 	pub fn lookup(ident: &str) -> Option<Solver> {
 		Some(Solver {
 			ident: ident.into(),
+			#[cfg(all(feature = "fznso", not(target_family = "wasm")))]
+			library: None,
+		})
+	}
+
+	/// Load a native FZnSO solver for the NanoZinc target.
+	///
+	/// # Safety
+	/// The path must refer to a trusted library implementing the FZnSO ABI.
+	/// See [`::fznso::Library::new`] for the library's ABI requirements.
+	#[cfg(all(feature = "fznso", not(target_family = "wasm")))]
+	pub unsafe fn from_fznso_library(path: impl AsRef<Path>) -> Result<Self> {
+		// SAFETY: the caller guarantees a valid FZnSO implementation.
+		let library =
+			unsafe { ::fznso::Library::new(path.as_ref()) }.map_err(|err| Error::Solver {
+				message: format!("cannot load FZnSO solver: {err}"),
+			})?;
+		Ok(Self {
+			ident: path.as_ref().display().to_string(),
+			library: Some(library),
 		})
 	}
 }

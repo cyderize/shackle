@@ -30,7 +30,18 @@ impl Program {
 	/// Solutions are emitted to the callback, and the resulting status is returned.
 	pub fn run<F: Fn(&Message) -> Result<()>>(&mut self, msg_callback: F) -> Result<Status> {
 		if self.target == CompileTarget::NanoZinc {
-			todo!("NanoZinc solver support");
+			#[cfg(all(feature = "fznso", not(target_family = "wasm")))]
+			return self.run_fznso(msg_callback);
+			#[cfg(not(all(feature = "fznso", not(target_family = "wasm"))))]
+			return Err(Error::Solver {
+				message: "NanoZinc solving requires the native `fznso` feature".into(),
+			});
+		}
+		#[cfg(all(feature = "fznso", not(target_family = "wasm")))]
+		if self.slv.library.is_some() {
+			return Err(Error::Solver {
+				message: "FZnSO solvers require the NanoZinc target".into(),
+			});
 		}
 		// Every input needs a value, from the data or (when optional) absent
 		let mut missing = self

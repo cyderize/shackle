@@ -16,6 +16,7 @@ pub use value::{AnnotationView, DataView, FloatVal, IntVal, Value};
 
 use crate::{
 	comprehension::ComprehensionState,
+	error::OutputBindingError,
 	nanozinc::NanoZinc,
 	stack::{CallFrame, SlotIndex, Stack},
 	value::{FLOAT_SET_INF, INT_SET_INF},
@@ -146,6 +147,18 @@ impl<'a> Interpreter<'a> {
 		self.stack[self.program.inputs[index].slot] = value;
 		self.bound_inputs[index] = true;
 		Ok(())
+	}
+
+	/// Set the value of an output variable.
+	pub fn get_output(&mut self, name: &str) -> Result<Value, OutputBindingError> {
+		let index = self
+			.program
+			.outputs
+			.iter()
+			.position(|input| input.name == name)
+			.ok_or_else(|| OutputBindingError::UnknownOutput(name.to_owned()))?;
+		let value = self.stack[self.program.outputs[index].slot].fix()?;
+		Ok(value)
 	}
 
 	fn start_execution(&mut self) -> Result<(), RuntimeError> {
@@ -779,6 +792,7 @@ mod tests {
 		shackle_ir::Program {
 			global_slot_count: 2,
 			inputs: Vec::new(),
+			outputs: Vec::new(),
 			functions,
 			annotations: Default::default(),
 			main_entry_point: main,

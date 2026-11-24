@@ -15,6 +15,7 @@ pub struct IntVar {
 	alias: Option<Value>,
 	defining_constraints: DefiningConstraints,
 	output: bool,
+	solution_value: Option<Value>,
 }
 
 impl PartialEq for IntVar {
@@ -61,6 +62,9 @@ impl IntVar {
 
 	/// Get the fixed value of the variable, if it is fixed.
 	pub fn fix(&self) -> Result<Value, ValueError> {
+		if let Some(value) = self.solution_value() {
+			return Ok(value.clone());
+		}
 		if let Some(domain) = &self.domain {
 			let d = domain.as_int_set();
 			if d.card() == 1.into() {
@@ -102,6 +106,21 @@ impl IntVar {
 	pub fn set_output(&mut self, output: bool) {
 		self.output = output;
 	}
+
+	/// Get the solution value of the variable.
+	pub fn solution_value(&self) -> Option<&Value> {
+		self.solution_value.as_ref()
+	}
+
+	/// Set the solution value of the variable.
+	pub fn set_solution_value(&mut self, value: Value) {
+		self.solution_value = Some(value);
+	}
+
+	/// Clear the solution value of the variable.
+	pub fn clear_solution_value(&mut self) {
+		self.solution_value = None;
+	}
 }
 
 define_var_ref!(IntVar, IntVarRef);
@@ -125,6 +144,7 @@ impl Value {
 					alias: None,
 					defining_constraints: DefiningConstraints::default(),
 					output: false,
+					solution_value: None,
 				})]
 				.into_iter(),
 			),

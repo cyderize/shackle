@@ -15,6 +15,7 @@ pub struct BoolVar {
 	alias: Option<Value>,
 	defining_constraints: DefiningConstraints,
 	output: bool,
+	solution_value: Option<bool>,
 }
 
 impl PartialEq for BoolVar {
@@ -57,13 +58,15 @@ impl BoolVar {
 
 	/// Get the fixed value of the variable, if it is fixed.
 	pub fn fix(&self) -> Result<Value, ValueError> {
-		if let Some(domain) = self.domain {
-			Ok(domain.into())
-		} else {
-			Err(ValueError {
-				reason: "Variable is not fixed",
-			})
+		if let Some(value) = self.solution_value() {
+			return Ok(value.into());
 		}
+		if let Some(domain) = self.domain {
+			return Ok(domain.into());
+		}
+		Err(ValueError {
+			reason: "Variable is not fixed",
+		})
 	}
 
 	pub(super) fn take_dead_contents(&mut self) -> Vec<Value> {
@@ -93,6 +96,21 @@ impl BoolVar {
 	pub fn set_output(&mut self, output: bool) {
 		self.output = output;
 	}
+
+	/// Get the solution value of the variable.
+	pub fn solution_value(&self) -> Option<bool> {
+		self.solution_value
+	}
+
+	/// Set the solution value of the variable.
+	pub fn set_solution_value(&mut self, value: bool) {
+		self.solution_value = Some(value);
+	}
+
+	/// Clear the solution value of the variable.
+	pub fn clear_solution_value(&mut self) {
+		self.solution_value = None;
+	}
 }
 
 define_var_ref!(BoolVar, BoolVarRef);
@@ -115,6 +133,7 @@ impl Value {
 					alias: None,
 					defining_constraints: DefiningConstraints::default(),
 					output: false,
+					solution_value: None,
 				})]
 				.into_iter(),
 			),

@@ -894,6 +894,7 @@ mod tests {
 		let mut program = shackle_ir::Program {
 			global_slot_count: 0,
 			inputs: Vec::new(),
+			outputs: Vec::new(),
 			functions: Default::default(),
 			annotations: Default::default(),
 			main_entry_point: function_id,

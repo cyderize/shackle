@@ -107,6 +107,9 @@ enum SubCommand {
 /// Solve the given model instance using the given solver
 #[derive(Args)]
 struct Solve {
+	/// Path to a trusted FZnSO solver library (requires --target nanozinc)
+	#[arg(long, value_hint = clap::ValueHint::FilePath)]
+	fznso_library: Option<PathBuf>,
 	#[arg(long)]
 	statistics: bool,
 	#[arg(long)]
@@ -123,7 +126,20 @@ impl Solve {
 	/// the corresponding functions in the modelling libraries.
 	pub fn dispatch(&self) -> Result<()> {
 		let (model, data) = self.base.sort_files()?;
-		let slv = self.base.solver()?;
+		let slv = if let Some(path) = &self.fznso_library {
+			#[cfg(all(feature = "fznso", not(target_family = "wasm")))]
+			{
+				// SAFETY: --fznso-library explicitly selects a trusted native plugin.
+				unsafe { Solver::from_fznso_library(path) }?
+			}
+			#[cfg(not(all(feature = "fznso", not(target_family = "wasm"))))]
+			return Err(Report::msg(format!(
+				"loading {} requires the native `fznso` feature",
+				path.display()
+			)));
+		} else {
+			self.base.solver()?
+		};
 
 		// Construct model, typecheck, and compile into program
 		let mut model = Model::from_file(model);

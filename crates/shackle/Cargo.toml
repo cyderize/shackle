@@ -7,6 +7,13 @@ description = "The MiniZInc constraint modelling compiler framework"
 name = "shackle"
 version = "0.1.0"
 
+[features]
+fznso = ["dep:fznso", "dep:rangelist"]
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+fznso = {git = "https://github.com/Dekker1/FZnSO.git", branch = "main", optional = true}
+rangelist = {version = "0.6.0", optional = true}
+
 [dependencies]
 itertools = {workspace = true}
 log = {workspace = true}

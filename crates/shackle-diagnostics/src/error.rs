@@ -569,6 +569,13 @@ pub struct MissingData {
 /// Main Shackle error type
 #[derive(Error, Diagnostic, Debug, PartialEq, Eq, Clone)]
 pub enum Error {
+	/// Solver configuration, unsupported model, or execution failure.
+	#[error("Solver error: {message}")]
+	#[diagnostic(code(shackle::solver))]
+	Solver {
+		/// Description of the solver failure.
+		message: String,
+	},
 	/// Multiple errors
 	#[error(transparent)]
 	#[diagnostic(transparent)]

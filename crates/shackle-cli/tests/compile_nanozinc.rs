@@ -142,7 +142,10 @@ fn compile_model_and_data_defined_enums() {
 			String::from_utf8_lossy(&result.stderr)
 		);
 		let output = fs::read_to_string(model.with_extension("shackle.nzn")).unwrap();
-		assert!(output.contains("var 1..2: _X_INTRODUCED_0;"), "{output}");
+		assert!(
+			output.contains("var 1..2: _X_INTRODUCED_0 :: output_var;"),
+			"{output}"
+		);
 		assert!(output.contains("_X_INTRODUCED_0, 2)"), "{output}");
 		assert!(output.contains("solve satisfy;"), "{output}");
 	}

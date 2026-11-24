@@ -15,8 +15,8 @@ use shackle_utils::{
 
 use crate::{
 	Annotation, AnnotationCall, AnnotationId, Array, Call, CallType, Expression, Function,
-	FunctionId, Identifier, Instruction, InstructionId, Literal, Origin, Program, Set, SlotId,
-	StringId, Tuple, TupleAccess, Value,
+	FunctionId, Identifier, Instruction, InstructionId, Literal, Origin, Output, Program, Set,
+	SlotId, StringId, Tuple, TupleAccess, Value,
 };
 
 /// Lower a model to IR
@@ -114,8 +114,35 @@ pub fn lower_model(db: &dyn Db, model: &shackle_mir::Model) -> Program {
 		inputs.windows(2).all(|pair| pair[0].name != pair[1].name),
 		"duplicate input name"
 	);
+
+	let mut outputs: Vec<_> = model
+		.global_vars
+		.iter()
+		.filter_map(|(id, global)| {
+			if global
+				.annotations
+				.iter()
+				.any(|ann| ctx.mir.annotations[*ann].name == ctx.ids.annotations.output)
+			{
+				let name = model.global_vars[id].name.expect("Output must have a name");
+				Some(Output {
+					name: name.0.lookup(db).to_owned(),
+					slot: ctx.global_slots[id],
+				})
+			} else {
+				None
+			}
+		})
+		.collect();
+	outputs.sort_by(|a, b| a.name.cmp(&b.name));
+	assert!(
+		outputs.windows(2).all(|pair| pair[0].name != pair[1].name),
+		"duplicate outputs name"
+	);
+
 	Program {
 		inputs,
+		outputs,
 		global_slot_count: global_slot_count as usize,
 		functions: ctx.functions,
 		annotations: ctx.annotations,

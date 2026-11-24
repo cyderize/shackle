@@ -147,7 +147,7 @@ pub fn eval_builtin(
 		Builtin::HasBounds(x) => false.into(),
 		Builtin::HasUpperBoundSet(_x) => false.into(),
 		Builtin::IsFixed(x) => is_fixed(x).into(),
-		Builtin::Fix(x) => fix(x)?,
+		Builtin::Fix(x) => x.fix()?,
 		Builtin::HasAnn { variable, ann } => false.into(),
 		Builtin::IsSame { variable, other } => (variable == other).into(),
 		Builtin::CompilerVersion => compiler_version(),
@@ -901,22 +901,6 @@ fn is_fixed(x: Value) -> bool {
 		DataView::Seq(s) => s.iter().all(|v| is_fixed(v.clone())),
 		_ => true,
 	}
-}
-
-fn fix(x: Value) -> Result<Value, ValueError> {
-	match x.deref() {
-		DataView::BoolVar(v) => return v.fix(),
-		DataView::IntVar(v) => return v.fix(),
-		DataView::FloatVar(v) => return v.fix(),
-		DataView::IntSetVar(v) => return v.fix(),
-		DataView::Seq(s) => {
-			return Ok(Value::from_iter(
-				s.iter().cloned().map(fix).collect::<Result<Vec<_>, _>>()?,
-			));
-		}
-		_ => (),
-	}
-	Ok(x)
 }
 
 fn array_slice(array: Value, slices: Value) -> Value {

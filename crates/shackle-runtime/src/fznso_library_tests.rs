@@ -1,0 +1,219 @@
+//! Compiler/runtime checks of the solver-independent FZnSO MiniZinc library.
+use std::{fs, path::PathBuf};
+
+use shackle_hir::{
+	CompilerDatabase,
+	db::Setter,
+	input::{CompilerSettings, InlineModelFile, InputFiles, InputLang},
+};
+
+use crate::{Interpreter, Value};
+
+fn share() -> PathBuf {
+	PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../share/minizinc")
+}
+
+fn database(source: String) -> CompilerDatabase {
+	let mut db = CompilerDatabase::default();
+	let settings = CompilerSettings::get(&db);
+	let _ = settings.set_stdlib_directory(&mut db).to(Some(share()));
+	let _ = settings.set_use_fznso_libraries(&mut db).to(true);
+	let file = InlineModelFile::new(&db, source, InputLang::MiniZinc).into();
+	let _ = InputFiles::get(&db).set_files(&mut db).to(vec![file]);
+	let errors = shackle_hir::all_errors(&db);
+	assert!(errors.is_empty(), "{errors:#?}");
+	db
+}
+
+fn interpreter(ir: &shackle_ir::Program) -> Interpreter<'_> {
+	let mut i = Interpreter::new(ir);
+	// The stdlib's optional compiler switches use their defaults when absent.
+	for input in ir.inputs() {
+		assert!(input.name.starts_with("mzn_"));
+		i.set_input(
+			&input.name,
+			Value::from_iter([Value::from(false), Value::from(0)]),
+		)
+		.unwrap();
+	}
+	i
+}
+
+fn optional_files(directory: &str) -> Vec<PathBuf> {
+	let mut paths: Vec<_> = fs::read_dir(share().join(directory))
+		.unwrap()
+		.map(|entry| entry.unwrap().path())
+		.filter(|path| {
+			path.extension().is_some_and(|extension| extension == "mzn")
+				&& path.file_stem().unwrap().to_str().unwrap().contains("_opt")
+		})
+		.collect();
+	paths.sort();
+	paths
+}
+
+#[test]
+fn all_optional_registry_declarations_and_stdlib_rewrites_typecheck() {
+	let constraints = optional_files("fznso_constraints");
+	assert_eq!(constraints.len(), 52); // 34 entries and 18 non-functional reifications.
+	let rewrites = optional_files("fznso_rewrite");
+	assert_eq!(rewrites.len(), 48);
+	let source = constraints
+		.iter()
+		.chain(&rewrites)
+		.map(|path| format!("include {:?};\n", path.file_name().unwrap()))
+		.collect::<String>();
+	let _ = database(source);
+}
+
+#[test]
+fn optional_rewrite_preserves_absent_payload_and_passes_separate_flags() {
+	let db = database(r#"
+		include "fzn_all_different_int_opt.mzn";
+		constraint fzn_all_different_int_opt([mzn_construct_opt((false, 7)), mzn_construct_opt((true, 3))]);
+	"#.into());
+	let ir = shackle_ir::Program::lower_from_mir(&db);
+	let mut i = interpreter(&ir);
+	i.run().unwrap();
+	let calls = i.nanozinc().delayed_constraints_snapshot();
+	let call = calls
+		.iter()
+		.find(|c| {
+			ir.strings[ir.functions[c.function].name].starts_with("fzn_int_all_different_opt")
+		})
+		.unwrap();
+	assert_eq!(call.arguments.len(), 2);
+	assert_eq!(
+		call.arguments[0],
+		Value::from_iter([Value::from(7), Value::from(3)])
+	);
+	assert_eq!(
+		call.arguments[1],
+		Value::from_iter([Value::from(false), Value::from(true)])
+	);
+}
+
+#[test]
+fn optional_decompositions_match_upstream_reference_cases() {
+	// Specialise the actual formulae to parameter arguments so the runtime can
+	// check them without a solver. A separate test checks the original var
+	// declarations and rewrites. Circuit delegates to a var subcircuit fallback,
+	// so it is covered by declaration/IR tests rather than this specialisation.
+	let mut source = String::new();
+	for path in optional_files("fznso_constraints") {
+		if path
+			.file_name()
+			.unwrap()
+			.to_str()
+			.unwrap()
+			.contains("circuit")
+		{
+			continue;
+		}
+		let text = fs::read_to_string(path).unwrap();
+		source.push_str(
+			&text
+				.replace("predicate fzn_", "test check_")
+				.replace("var ", "")
+				.replace(":: mzn_delayed", ""),
+		);
+	}
+	source.push_str(include_str!("../tests/fznso-opt-cases.mzn"));
+	// Float forms have the same definitions, but are absent from upstream's
+	// integer/Boolean conformance cases. Include type-specific edge checks.
+	source.push_str(
+		r#"
+		constraint check_float_increasing_opt([2.5, -99.0, 1.5], [true, false, true]) = false;
+		constraint check_float_strictly_increasing_opt([2.5, -99.0, 2.5], [true, false, true]) = false;
+		constraint check_float_array_arg_max_opt([9.5, 2.5, 2.5], [false, true, true], -2, -1);
+		constraint check_float_array_arg_min_opt([9.5, 2.5, 2.5], [false, false, false], -2, -2);
+		constraint check_float_array_arg_val_opt([9.5, 2.5], [false, true], 0, -7.0, false, 0);
+		constraint check_float_if_then_else_opt([true, true], [9.5, 2.5], [false, true], -7.0, false);
+		constraint check_int_cumulative_opt([99], [false], [-5], [-10], -1) = false;
+		constraint check_int_cumulative_opt([0, 0], [true, true], [3, 1], [2, -2], 1) = false;
+		constraint check_int_disjunctive_opt([0, 1], [true, true], [3, 0]);
+		constraint check_int_disjunctive_strict_opt([0, 1], [true, true], [3, 0]) = false;
+	"#,
+	);
+	let db = database(source);
+	let ir = shackle_ir::Program::lower_from_mir(&db);
+	let mut i = interpreter(&ir);
+	i.run().unwrap();
+	assert!(
+		i.nanozinc()
+			.items()
+			.all(|item| !matches!(item, crate::nanozinc::Item::Constraint(_))),
+		"parameter checks must not defer work to a solver"
+	);
+}
+
+#[test]
+fn all_stdlib_optional_rewrites_reach_their_registry_calls() {
+	let mut source = String::new();
+	let mut expected = std::collections::BTreeMap::new();
+	for line in include_str!("../tests/fznso-opt-rewrites.txt")
+		.lines()
+		.filter(|line| !line.starts_with('#'))
+	{
+		let fields: Vec<_> = line.split('|').collect();
+		assert_eq!(fields.len(), 3);
+		source.push_str(&format!(
+			"include {:?};\nconstraint {};\n",
+			fields[0], fields[2]
+		));
+		*expected.entry(format!("fzn_{}", fields[1])).or_insert(0) += 1;
+	}
+	let db = database(source);
+	let ir = shackle_ir::Program::lower_from_mir(&db);
+	let mut i = interpreter(&ir);
+	i.run().unwrap();
+	let mut actual = std::collections::BTreeMap::new();
+	for call in i.nanozinc().delayed_constraints_snapshot() {
+		let name = &ir.strings[ir.functions[call.function].name];
+		let name = name.strip_suffix("_root").unwrap_or(name);
+		// Optional Boolean increasing uses the integer propagator, with a
+		// Boolean-to-integer channel for its raw payload.
+		if name == "fzn_bool_to_int" || name == "fzn_bool_clause" {
+			continue;
+		}
+		*actual.entry(name.to_owned()).or_insert(0) += 1;
+	}
+	assert_eq!(actual, expected);
+}
+
+#[test]
+fn optional_base_include_makes_its_reified_registry_form_available() {
+	let db = database(
+		r#"
+		include "fzn_all_different_int_opt.mzn";
+		var bool: b;
+		constraint fzn_int_all_different_opt_reif([7, 3], [false, true], b);
+	"#
+		.into(),
+	);
+	let ir = shackle_ir::Program::lower_from_mir(&db);
+	let mut i = interpreter(&ir);
+	i.run().unwrap();
+	assert!(i.nanozinc().delayed_constraints_snapshot().iter().any(|c| {
+		ir.strings[ir.functions[c.function].name].starts_with("fzn_int_all_different_opt_reif")
+	}));
+}
+
+#[test]
+fn boolean_equality_reaches_registry_clauses_without_bridge_translation() {
+	let db = database("var bool: x; var bool: y; constraint x = y;".into());
+	let ir = shackle_ir::Program::lower_from_mir(&db);
+	let mut i = interpreter(&ir);
+	i.run().unwrap();
+	let text = i.nanozinc_mut().print(&ir);
+	assert!(!text.contains("constraint bool_eq"), "{text}");
+	assert!(
+		i.nanozinc()
+			.delayed_constraints_snapshot()
+			.iter()
+			.filter(|call| ir.strings[ir.functions[call.function].name]
+				.starts_with("fzn_bool_clause_root"))
+			.count()
+			>= 2
+	);
+}

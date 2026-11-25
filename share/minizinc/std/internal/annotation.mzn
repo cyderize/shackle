@@ -84,3 +84,4 @@ function ann: warm_start(array [int] of var set of int: x, array [int] of set of
 function ann: mzn_path(int: i) = empty_annotation;
 
 annotation mzn_no_remove;
+annotation mzn_delayed;

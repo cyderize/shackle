@@ -1,0 +1,7 @@
+% Split MiniZinc options into raw values and occurrence flags.
+% mzn_destruct_opt(v).2 deliberately avoids the occurrence requirement of deopt(v).
+
+include "fzn_int_increasing_opt.mzn";
+
+predicate fzn_increasing_bool(array [int] of var opt bool: xs) =
+	fzn_int_increasing_opt([bool2int(mzn_destruct_opt(v).2) | v in xs], [occurs(v) | v in xs]);

@@ -124,6 +124,9 @@ impl Model {
 	/// Set the compilation target
 	pub fn set_target(&mut self, target: CompileTarget) {
 		self.target = target;
+		CompilerSettings::get(&self.db)
+			.set_use_fznso_libraries(&mut self.db)
+			.to(target == CompileTarget::NanoZinc);
 		match target {
 			CompileTarget::MicroZinc | CompileTarget::NanoZinc => Transformer::set_transforms(
 				&mut self.db,

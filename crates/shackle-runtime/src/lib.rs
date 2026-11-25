@@ -1693,3 +1693,6 @@ any: x = foo();
 
 #[cfg(test)]
 mod delayed_tests;
+
+#[cfg(test)]
+mod fznso_library_tests;

@@ -30,15 +30,17 @@ fn compile_data_in_both_formats() {
 		);
 		let output = fs::read_to_string(model.with_extension("shackle.nzn")).unwrap();
 		assert!(
-			output.contains("constraint int_le(_X_INTRODUCED_0, 3);"),
+			output.contains("constraint fzn_int_lin_le_root([1, -1], [_X_INTRODUCED_0, 3], 0);"),
 			"{output}"
 		);
 		assert!(
-			output.contains("constraint int_le(2, _X_INTRODUCED_0);"),
+			output.contains("constraint fzn_int_lin_le_root([1, -1], [2, _X_INTRODUCED_0], 0);"),
 			"{output}"
 		);
 		assert!(
-			output.contains(&format!("constraint int_le(_X_INTRODUCED_0, {expected});")),
+			output.contains(&format!(
+				"constraint fzn_int_lin_le_root([1, -1], [_X_INTRODUCED_0, {expected}], 0);"
+			)),
 			"{output}"
 		);
 		assert!(
@@ -146,7 +148,10 @@ fn compile_model_and_data_defined_enums() {
 			output.contains("var 1..2: _X_INTRODUCED_0 :: output_var;"),
 			"{output}"
 		);
-		assert!(output.contains("_X_INTRODUCED_0, 2)"), "{output}");
+		assert!(
+			output.contains("constraint fzn_int_lin_eq_root([1, -1], [_X_INTRODUCED_0, 2], 0);"),
+			"{output}"
+		);
 		assert!(output.contains("solve satisfy;"), "{output}");
 	}
 }
@@ -225,10 +230,15 @@ fn compile_variable_array_index() {
 		"{}",
 	);
 	assert!(
-		output.contains("constraint array_var_int_element"),
+		output.contains(
+			"constraint fzn_int_array_element_root([_X_INTRODUCED_0, _X_INTRODUCED_1], 1, _X_INTRODUCED_4, _X_INTRODUCED_5)"
+		),
 		"{output}"
 	);
-	assert!(output.contains("solve minimize "), "{output}");
+	assert!(
+		output.contains("solve minimize _X_INTRODUCED_5;"),
+		"{output}"
+	);
 }
 
 #[test]
@@ -264,10 +274,17 @@ fn compile_promise_total_predicate_in_root_context() {
 	);
 	// The root call must retain both the local definition and the assertion of its result.
 	assert!(
-		output.contains("(_X_INTRODUCED_1, _X_INTRODUCED_0);"),
+		output.contains("constraint fzn_bool_clause_root([_X_INTRODUCED_1], [_X_INTRODUCED_0]);"),
 		"{output}"
 	);
-	assert!(output.contains("(_X_INTRODUCED_1, 1);"), "{output}");
+	assert!(
+		output.contains("constraint fzn_bool_clause_root([_X_INTRODUCED_0], [_X_INTRODUCED_1]);"),
+		"{output}"
+	);
+	assert!(
+		output.contains("constraint fzn_bool_clause_root([_X_INTRODUCED_1], [true]);"),
+		"{output}"
+	);
 	assert!(output.contains("solve satisfy;"), "{output}");
 }
 
@@ -283,16 +300,26 @@ fn compile_nested_promise_total_predicates_preserves_value_definitions() {
 		"{}",
 	);
 	// Root assertions remain posted while nested value calls keep their defining group.
-	assert!(output.contains("% defined by group"), "{output}");
 	assert!(
-		output.contains("(_X_INTRODUCED_3, _X_INTRODUCED_0);"),
+		output.contains("var bool: _X_INTRODUCED_3; % defined by group 1"),
 		"{output}"
 	);
 	assert!(
-		output.contains("(_X_INTRODUCED_2, _X_INTRODUCED_3);"),
+		output.contains(concat!(
+			"% defining group 1\n",
+			"constraint fzn_bool_clause_root([_X_INTRODUCED_3], [_X_INTRODUCED_0]);\n",
+			"constraint fzn_bool_clause_root([_X_INTRODUCED_0], [_X_INTRODUCED_3]);",
+		)),
 		"{output}"
 	);
-	assert!(output.contains("(_X_INTRODUCED_2, 1);"), "{output}");
+	assert!(
+		output.contains("constraint fzn_bool_clause_root([_X_INTRODUCED_2], [_X_INTRODUCED_3]);"),
+		"{output}"
+	);
+	assert!(
+		output.contains("constraint fzn_bool_clause_root([_X_INTRODUCED_2], [true]);"),
+		"{output}"
+	);
 	assert!(output.contains("solve satisfy;"), "{output}");
 }
 
@@ -303,13 +330,17 @@ fn compile_variable_boolean_conditional_in_root_context() {
 		constraint if b then x else y endif; solve satisfy;",
 		"{}",
 	);
-	// The helper decomposes into guarded clauses, and its selected result is asserted.
-	assert_eq!(
-		output.matches("constraint bool_clause(").count(),
-		2,
+	// The conditional selects a branch and its result is asserted.
+	assert!(
+		output.contains(
+			"constraint fzn_bool_if_then_else_root([_X_INTRODUCED_0, true], [_X_INTRODUCED_1, _X_INTRODUCED_2], _X_INTRODUCED_3);"
+		),
 		"{output}"
 	);
-	assert!(output.contains("(_X_INTRODUCED_3, 1);"), "{output}");
+	assert!(
+		output.contains("constraint fzn_bool_clause_root([_X_INTRODUCED_3], [true]);"),
+		"{output}"
+	);
 	assert!(output.contains("solve satisfy;"), "{output}");
 }
 
@@ -335,24 +366,23 @@ fn compile_parity_predicates_in_root_and_value_contexts() {
 		"array[1..3] of var bool: x;",
 		"enum E = {a, b, c}; array[E] of var bool: x;",
 	] {
-		for (expression, arguments) in [
-			("constraint xorall(x);", 3),
-			("var bool: r = xorall(x); constraint not r;", 4),
-			("constraint iffall(x);", 4),
-			("var bool: r = iffall(x); constraint not r;", 5),
+		// Value calls emit a second XOR to link the auxiliary Boolean to the result.
+		for (expression, expected_argument_counts) in [
+			("constraint xorall(x);", &[3][..]),
+			("var bool: r = xorall(x); constraint not r;", &[4, 2]),
+			("constraint iffall(x);", &[4]),
+			("var bool: r = iffall(x); constraint not r;", &[5, 2]),
 		] {
 			let output = compile_nanozinc_source(
 				&format!("{declaration} {expression} solve satisfy;"),
 				"{}",
 			);
-			let parity = output.split("constraint array_bool_xor([").nth(1).unwrap();
-			let values = parity.split(']').next().unwrap();
-			assert_eq!(values.split(',').count(), arguments, "{output}");
-			assert_eq!(
-				output.matches("constraint array_bool_xor([").count(),
-				1,
-				"{output}"
-			);
+			let argument_counts = output
+				.lines()
+				.filter_map(|line| line.strip_prefix("constraint fzn_bool_array_xor_root(["))
+				.map(|arguments| arguments.split(']').next().unwrap().split(',').count())
+				.collect::<Vec<_>>();
+			assert_eq!(argument_counts, expected_argument_counts, "{output}");
 			assert!(output.contains("solve satisfy;"), "{output}");
 		}
 	}

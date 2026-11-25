@@ -283,6 +283,11 @@ mod compiler_settings {
 		/// The directory for the globals library.
 		pub globals_directory: Option<PathBuf>,
 
+		/// Whether to search the bundled FZnSO constraint and rewrite libraries.
+		#[default]
+		#[returns(copy)]
+		pub use_fznso_libraries: bool,
+
 		/// Whether or not to ignore stdlib.
 		#[returns(copy)]
 		pub ignore_stdlib: bool,
@@ -304,6 +309,7 @@ impl CompilerSettings {
 		let stdlib_directory = source_settings.stdlib_directory(source).clone();
 		let minizinc_stdlib_directory = source_settings.minizinc_stdlib_directory(source).clone();
 		let globals_directory = source_settings.globals_directory(source).clone();
+		let use_fznso_libraries = source_settings.use_fznso_libraries(source);
 		let ignore_stdlib = source_settings.ignore_stdlib(source);
 		let target_settings = Self::get(target);
 		let _ = target_settings
@@ -318,6 +324,9 @@ impl CompilerSettings {
 		let _ = target_settings
 			.set_globals_directory(target)
 			.to(globals_directory);
+		let _ = target_settings
+			.set_use_fznso_libraries(target)
+			.to(use_fznso_libraries);
 		let _ = target_settings.set_ignore_stdlib(target).to(ignore_stdlib);
 	}
 }
@@ -367,6 +376,10 @@ fn include_search_dirs(db: &dyn Db) -> Vec<PathBuf> {
 		}
 	}
 	if let Some(shackle_share) = shackle_share_directory(db) {
+		if settings.use_fznso_libraries(db) {
+			include_dirs.push(shackle_share.join("fznso_constraints"));
+			include_dirs.push(shackle_share.join("fznso_rewrite"));
+		}
 		// For now, add shackle's stdlib dir to override the old compiler's one
 		include_dirs.push(shackle_share.join("std"));
 	}
@@ -691,6 +704,9 @@ mod tests {
 		let _ = source_settings
 			.set_globals_directory(&mut source)
 			.to(Some(PathBuf::from("globals")));
+		let _ = source_settings
+			.set_use_fznso_libraries(&mut source)
+			.to(true);
 		let _ = source_settings.set_ignore_stdlib(&mut source).to(true);
 
 		let mut target = CompilerDatabase::default();
@@ -709,6 +725,7 @@ mod tests {
 			target_settings.globals_directory(&target),
 			&Some(PathBuf::from("globals"))
 		);
+		assert!(target_settings.use_fznso_libraries(&target));
 		assert!(target_settings.ignore_stdlib(&target));
 	}
 

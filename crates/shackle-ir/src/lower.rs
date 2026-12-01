@@ -259,7 +259,14 @@ impl<'a, 'db> FunctionLowerer<'a, 'db> {
 				let function = self.parent.function_map[call.function];
 				let mir_fn = &self.parent.mir.functions[call.function];
 				let kind = if mir_fn.body.is_some() {
-					CallType::Function
+					if mir_fn.annotations.iter().any(|ann| {
+						self.parent.mir.annotations[*ann].name
+							== self.parent.ids.annotations.mzn_delayed
+					}) {
+						CallType::Delayed
+					} else {
+						CallType::Function
+					}
 				} else {
 					CallType::Predicate
 				};

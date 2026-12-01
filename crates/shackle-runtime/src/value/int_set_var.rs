@@ -121,6 +121,11 @@ impl IntSetVar {
 		&self.defining_constraints
 	}
 
+	/// Mutably access the definition handle, for ownership-safe replacement.
+	pub(crate) fn defining_constraints_mut(&mut self) -> &mut DefiningConstraints {
+		&mut self.defining_constraints
+	}
+
 	/// Set the defining constraints of the variable.
 	pub fn set_defining_constraints(&mut self, defining_constraints: DefiningConstraints) {
 		self.defining_constraints = defining_constraints;

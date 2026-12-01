@@ -5,7 +5,7 @@
 use std::{
 	fmt::Write,
 	sync::{
-		Arc, Weak,
+		Arc, Mutex, Weak,
 		atomic::{AtomicU64, Ordering},
 	},
 };
@@ -132,6 +132,7 @@ impl NanoZinc {
 		function: shackle_ir::FunctionId,
 		arguments: impl IntoIterator<Item = Value>,
 		annotations: impl IntoIterator<Item = Value>,
+		is_delayed: bool,
 	) {
 		let arguments = arguments.into_iter().collect();
 		let annotations = annotations.into_iter().collect();
@@ -139,6 +140,7 @@ impl NanoZinc {
 			function,
 			arguments,
 			annotations,
+			is_delayed,
 		};
 
 		if let Some(pending) = self.pending.last_mut() {
@@ -156,43 +158,9 @@ impl NanoZinc {
 	/// Pop the top pending NanoZinc context off the stack and apply it to the model
 	pub fn pop_pending(&mut self) {
 		let pending = self.pending.pop().unwrap();
-		let cons = pending
-			.constraints
-			.into_iter()
-			.map(|c| DefiningConstraint {
-				function: c.function,
-				arguments: c
-					.arguments
-					.iter()
-					.map(|v| DefiningConstraintArgument::new(v, &pending.variables_defined))
-					.collect(),
-				annotations: c
-					.annotations
-					.iter()
-					.map(|v| DefiningConstraintArgument::new(v, &pending.variables_defined))
-					.collect(),
-			})
-			.collect();
-		let defining = DefiningConstraints {
-			constraints: Some(Arc::new(DefinitionGroup { constraints: cons })),
-			weak: None,
-		};
-		for v in pending.variables_defined {
-			match v.deref() {
-				DataView::BoolVar(mut var) => {
-					var.set_defining_constraints(defining.clone());
-				}
-				DataView::IntVar(mut var) => {
-					var.set_defining_constraints(defining.clone());
-				}
-				DataView::FloatVar(mut var) => {
-					var.set_defining_constraints(defining.clone());
-				}
-				DataView::IntSetVar(mut var) => {
-					var.set_defining_constraints(defining.clone());
-				}
-				_ => unreachable!("Not a variable"),
-			}
+		let defining = DefiningConstraints::new(&pending.variables_defined, &pending.constraints);
+		for v in &pending.variables_defined {
+			v.install_definitions(&defining);
 		}
 	}
 
@@ -204,6 +172,212 @@ impl NanoZinc {
 	/// Iterate over the items in the model mutably.
 	pub fn items_mut(&mut self) -> impl Iterator<Item = &mut Item> {
 		self.items.iter_mut()
+	}
+
+	/// Get the top-level delayed constraints (excluding shared definitions).
+	pub fn delayed_constraints(&self) -> impl Iterator<Item = &Constraint> {
+		self.items.iter().filter_map(|item| match item {
+			Item::Constraint(constraint) if constraint.is_delayed => Some(constraint),
+			_ => None,
+		})
+	}
+
+	/// Get mutable references to top-level delayed constraints only.
+	pub fn delayed_constraints_mut(&mut self) -> impl Iterator<Item = &mut Constraint> {
+		self.items.iter_mut().filter_map(|item| match item {
+			Item::Constraint(constraint) if constraint.is_delayed => Some(constraint),
+			_ => None,
+		})
+	}
+
+	/// Remove and return top-level delayed constraints only.
+	pub fn take_delayed_constraints(&mut self) -> Vec<Constraint> {
+		let mut delayed = Vec::new();
+		self.items.retain(|item| match item {
+			Item::Variable(_) => true,
+			Item::Constraint(constraint) => {
+				if constraint.is_delayed {
+					delayed.push(constraint.clone());
+					false
+				} else {
+					true
+				}
+			}
+		});
+		delayed
+	}
+
+	/// Snapshot all reachable delayed calls, including shared definitions.
+	///
+	/// The returned calls own their arguments. Mutating a snapshot does not
+	/// change the model. No definition or variable locks are held by the result.
+	pub fn delayed_constraints_snapshot(&self) -> Vec<Constraint> {
+		self.delayed_owners()
+			.into_iter()
+			.flat_map(|owner| owner.constraints.into_iter().filter(|c| c.is_delayed))
+			.collect()
+	}
+
+	/// Mark selected delayed calls complete, retaining them as model constraints.
+	///
+	/// Visits each delayed occurrence in the starting model, including reachable
+	/// shared definitions, exactly once. The predicate sees owned snapshots with
+	/// no variable or group locks held. Decisions are applied after all callbacks
+	/// return, so a panic leaves the completion flags unchanged. Returns the number
+	/// completed; subsequent calls skip those occurrences.
+	pub fn complete_delayed_constraints(
+		&mut self,
+		mut predicate: impl FnMut(&Constraint) -> bool,
+	) -> usize {
+		let decisions: Vec<_> = self
+			.delayed_owners()
+			.into_iter()
+			.map(|owner| {
+				let selected: Vec<_> = owner
+					.constraints
+					.iter()
+					.enumerate()
+					.filter_map(|(index, call)| {
+						(call.is_delayed && predicate(call)).then_some(index)
+					})
+					.collect();
+				(owner, selected)
+			})
+			.collect();
+		let mut completed = 0;
+		for (owner, selected) in decisions {
+			completed += selected.len();
+			if let Some(group) = owner.group {
+				let mut state = group.constraints.as_ref().unwrap().state.lock().unwrap();
+				for index in selected {
+					state.constraints[index].is_delayed = false;
+				}
+			} else {
+				for index in selected {
+					let Item::Constraint(call) = &mut self.items[owner.indices[index]] else {
+						unreachable!()
+					};
+					call.is_delayed = false;
+				}
+			}
+		}
+		completed
+	}
+
+	pub(crate) fn delayed_owners(&self) -> Vec<DelayedOwner> {
+		let mut owners = Vec::new();
+		let mut top = DelayedOwner {
+			group: None,
+			constraints: Vec::new(),
+			indices: Vec::new(),
+			outputs: FxHashSet::default(),
+		};
+		let mut todo = Vec::new();
+		for (index, item) in self.items.iter().enumerate() {
+			match item {
+				Item::Variable(weak) => todo.extend(weak.upgrade()),
+				Item::Constraint(c) => {
+					todo.extend(c.arguments.iter().chain(&c.annotations).cloned());
+					top.constraints.push(c.clone());
+					top.indices.push(index);
+				}
+			}
+		}
+		todo.extend(self.solve.annotations().iter().cloned());
+		match &self.solve {
+			Solve::Satisfy { .. } => {}
+			Solve::Minimize { objective, .. } | Solve::Maximize { objective, .. } => {
+				todo.push(objective.clone())
+			}
+		}
+		owners.push(top);
+		let mut variables = FxHashSet::default();
+		let mut groups = FxHashSet::default();
+		while let Some(value) = todo.pop() {
+			let id = match value.deref() {
+				DataView::BoolVar(v) => Some(v.ident()),
+				DataView::IntVar(v) => Some(v.ident()),
+				DataView::FloatVar(v) => Some(v.ident()),
+				DataView::IntSetVar(v) => Some(v.ident()),
+				DataView::Seq(seq) => {
+					todo.extend(seq.iter().cloned());
+					None
+				}
+				DataView::Annotation(a) => {
+					todo.extend(a.arguments.iter().cloned());
+					None
+				}
+				_ => None,
+			};
+			let Some(id) = id else {
+				continue;
+			};
+			if !variables.insert(id) {
+				continue;
+			}
+			let Some(group) = value.defining_constraints() else {
+				continue;
+			};
+			let ptr = Arc::as_ptr(group.constraints.as_ref().unwrap());
+			if !groups.insert(ptr) {
+				continue;
+			}
+			let outputs: FxHashSet<_> = group.outputs().into_iter().collect();
+			let constraints: Vec<_> = group.constraints().collect();
+			todo.extend(outputs.iter().cloned());
+			for c in &constraints {
+				todo.extend(c.arguments.iter().chain(&c.annotations).cloned());
+			}
+			owners.push(DelayedOwner {
+				group: Some(group),
+				constraints,
+				indices: Vec::new(),
+				outputs,
+			});
+		}
+		owners.retain(|owner| owner.constraints.iter().any(|c| c.is_delayed));
+		owners
+	}
+
+	pub(crate) fn begin_delayed_capture(&mut self) {
+		assert!(self.pending.is_empty());
+		self.push_pending();
+	}
+
+	pub(crate) fn finish_delayed_capture(&mut self) -> PendingNanoZinc {
+		assert_eq!(self.pending.len(), 1);
+		self.pending.pop().unwrap()
+	}
+
+	pub(crate) fn discard_delayed_capture(&mut self) {
+		self.pending.clear();
+	}
+
+	pub(crate) fn has_pending(&self) -> bool {
+		!self.pending.is_empty()
+	}
+
+	pub(crate) fn commit_delayed_owner(
+		&mut self,
+		owner: DelayedOwner,
+		replacements: Vec<Vec<Constraint>>,
+		outputs: FxHashSet<Value>,
+	) {
+		if let Some(group) = owner.group {
+			group.replace(
+				&outputs,
+				&replacements.into_iter().flatten().collect::<Vec<_>>(),
+			);
+		} else {
+			// New variable declarations were appended during evaluation; old item
+			// indices remain valid when constraint replacements run in reverse.
+			for (index, constraints) in owner.indices.into_iter().zip(replacements).rev() {
+				let _ = self
+					.items
+					.splice(index..=index, constraints.into_iter().map(Item::Constraint))
+					.collect::<Vec<_>>();
+			}
+		}
 	}
 
 	/// Get the solve item
@@ -444,6 +618,8 @@ pub struct Constraint<T = Value> {
 	pub arguments: Vec<T>,
 	/// Annotations on this constraint
 	pub annotations: Vec<Value>,
+	/// Whether this constraint requires further evaluation
+	pub is_delayed: bool,
 }
 
 /// A constraint which defines a variable (or variables)
@@ -452,20 +628,58 @@ struct DefiningConstraint {
 	function: shackle_ir::FunctionId,
 	arguments: Vec<DefiningConstraintArgument>,
 	annotations: Vec<DefiningConstraintArgument>,
+	is_delayed: bool,
+}
+
+impl DefiningConstraint {
+	fn new(c: &Constraint, outputs: &FxHashSet<Value>) -> Self {
+		Self {
+			function: c.function,
+			arguments: c
+				.arguments
+				.iter()
+				.map(|v| DefiningConstraintArgument::new(v, outputs))
+				.collect(),
+			annotations: c
+				.annotations
+				.iter()
+				.map(|v| DefiningConstraintArgument::new(v, outputs))
+				.collect(),
+			is_delayed: c.is_delayed,
+		}
+	}
 }
 
 /// The constraints shared by a set of defined variables.
-#[derive(Debug)]
 pub(crate) struct DefinitionGroup {
+	state: Mutex<DefinitionState>,
+}
+
+#[derive(Clone, Default)]
+struct DefinitionState {
 	constraints: Vec<DefiningConstraint>,
+	// Membership survives removal of the last argument mentioning an output.
+	outputs: Vec<WeakValue>,
+}
+
+impl std::fmt::Debug for DefinitionGroup {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		// Formatting values can lock variables: never do it under the group lock.
+		let state = self.state.lock().unwrap().clone();
+		f.debug_struct("DefinitionGroup")
+			.field("constraints", &state.constraints)
+			.field("outputs", &state.outputs)
+			.finish()
+	}
 }
 
 impl Drop for DefinitionGroup {
 	fn drop(&mut self) {
-		for constraint in &self.constraints {
-			for argument in constraint.arguments.iter().chain(&constraint.annotations) {
-				argument.cleanup_dead_outputs(self);
-			}
+		// No owners remain, so exclusive access needs no lock. Cleanup may lock
+		// variables and release other groups; keep it outside any group lock.
+		let outputs = self.state.get_mut().unwrap().outputs.clone();
+		for output in outputs {
+			output.cleanup_dead_definition(self);
 		}
 	}
 }
@@ -480,24 +694,20 @@ pub struct DefiningConstraints {
 impl PartialEq for DefiningConstraints {
 	fn eq(&self, other: &Self) -> bool {
 		match (&self.constraints, &other.constraints) {
-			(Some(a), Some(b)) => a.constraints == b.constraints,
+			(Some(a), Some(b)) => {
+				if Arc::ptr_eq(a, b) {
+					return true;
+				}
+				let a = a.state.lock().unwrap().constraints.clone();
+				let b = b.state.lock().unwrap().constraints.clone();
+				a == b
+			}
 			(None, None) => match (&self.weak, &other.weak) {
 				(Some(a), Some(b)) => Weak::ptr_eq(a, b),
 				(None, None) => true,
 				_ => false,
 			},
 			_ => false,
-		}
-	}
-}
-
-impl<T: IntoIterator<Item = DefiningConstraint>> From<T> for DefiningConstraints {
-	fn from(constraints: T) -> Self {
-		Self {
-			constraints: Some(Arc::new(DefinitionGroup {
-				constraints: constraints.into_iter().collect(),
-			})),
-			weak: None,
 		}
 	}
 }
@@ -513,7 +723,7 @@ impl DefiningConstraints {
 	/// Release variable guards before iterating: materialising an argument may
 	/// lock the same variable to upgrade a weak reference.
 	pub fn constraints(&self) -> impl Iterator<Item = Constraint<Value>> + '_ {
-		self.iter().map(|constraint| Constraint {
+		self.snapshot().into_iter().map(|constraint| Constraint {
 			function: constraint.function,
 			arguments: constraint
 				.arguments
@@ -525,6 +735,7 @@ impl DefiningConstraints {
 				.iter()
 				.map(DefiningConstraintArgument::to_value)
 				.collect(),
+			is_delayed: constraint.is_delayed,
 		})
 	}
 
@@ -571,17 +782,80 @@ impl DefiningConstraints {
 			.is_some_and(|weak| std::ptr::eq(weak.as_ptr(), group))
 	}
 
-	/// Iterate over the defining constraints (if any).
-	fn iter(&self) -> impl Iterator<Item = &DefiningConstraint> {
+	fn new(outputs: &FxHashSet<Value>, constraints: &[Constraint]) -> Self {
+		Self {
+			constraints: Some(Arc::new(DefinitionGroup {
+				state: Mutex::new(DefinitionState {
+					constraints: constraints
+						.iter()
+						.map(|c| DefiningConstraint::new(c, outputs))
+						.collect(),
+					outputs: outputs.iter().map(Value::downgrade).collect(),
+				}),
+			})),
+			weak: None,
+		}
+	}
+
+	fn snapshot(&self) -> Vec<DefiningConstraint> {
 		self.constraints
 			.as_ref()
-			.map(|arc| arc.constraints.iter())
-			.into_iter()
-			.flatten()
+			.map(|group| group.state.lock().unwrap().constraints.clone())
+			.unwrap_or_default()
+	}
+
+	fn outputs(&self) -> Vec<Value> {
+		let outputs = self
+			.constraints
+			.as_ref()
+			.map(|group| group.state.lock().unwrap().outputs.clone())
+			.unwrap_or_default();
+		outputs
+			.iter()
+			.map(|v| v.upgrade().expect("live group retains its outputs"))
+			.collect()
+	}
+
+	fn replace(&self, outputs: &FxHashSet<Value>, constraints: &[Constraint]) {
+		let next = DefinitionState {
+			constraints: constraints
+				.iter()
+				.map(|c| DefiningConstraint::new(c, outputs))
+				.collect(),
+			outputs: outputs.iter().map(Value::downgrade).collect(),
+		};
+		let old = {
+			let mut state = self.constraints.as_ref().unwrap().state.lock().unwrap();
+			std::mem::replace(&mut *state, next)
+		};
+		for output in outputs {
+			output.install_definitions(self);
+		}
+		drop(old);
 	}
 }
 
 impl Value {
+	fn install_definitions(&self, definitions: &DefiningConstraints) {
+		// Move the old handle out before dropping it: destruction can relock us.
+		let old = match self.deref() {
+			DataView::BoolVar(mut v) => {
+				std::mem::replace(v.defining_constraints_mut(), definitions.clone())
+			}
+			DataView::IntVar(mut v) => {
+				std::mem::replace(v.defining_constraints_mut(), definitions.clone())
+			}
+			DataView::FloatVar(mut v) => {
+				std::mem::replace(v.defining_constraints_mut(), definitions.clone())
+			}
+			DataView::IntSetVar(mut v) => {
+				std::mem::replace(v.defining_constraints_mut(), definitions.clone())
+			}
+			_ => unreachable!("defined output must be a variable"),
+		};
+		drop(old);
+	}
+
 	/// Retain this variable's shared defining constraints, releasing its lock
 	/// before returning. Returns none for non-variables or variables without a
 	/// definition group (including definitions that are still pending).
@@ -645,23 +919,6 @@ impl DefiningConstraintArgument {
 			} => Value::new_annotation(*annotation, arguments.iter().map(Self::to_value)),
 		}
 	}
-
-	fn cleanup_dead_outputs(&self, group: *const DefinitionGroup) {
-		match self {
-			Self::Input(_) => {}
-			Self::DefinedVariable(value) => value.cleanup_dead_definition(group),
-			Self::Seq(values) => {
-				for value in values {
-					value.cleanup_dead_outputs(group);
-				}
-			}
-			Self::Annotation { arguments, .. } => {
-				for value in arguments {
-					value.cleanup_dead_outputs(group);
-				}
-			}
-		}
-	}
 }
 
 /// Solve item
@@ -708,16 +965,185 @@ impl Default for Solve {
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
-struct PendingNanoZinc {
-	variables_defined: FxHashSet<Value>,
-	constraints: Vec<Constraint>,
+pub(crate) struct PendingNanoZinc {
+	pub(crate) variables_defined: FxHashSet<Value>,
+	pub(crate) constraints: Vec<Constraint>,
+}
+
+/// A retained snapshot of one owner for one delayed-evaluation round.
+pub(crate) struct DelayedOwner {
+	pub(crate) group: Option<DefiningConstraints>,
+	pub(crate) constraints: Vec<Constraint>,
+	indices: Vec<usize>,
+	pub(crate) outputs: FxHashSet<Value>,
+}
+
+impl PendingNanoZinc {
+	pub(crate) fn install(self) -> Vec<Constraint> {
+		if self.variables_defined.is_empty() {
+			return self.constraints;
+		}
+		let group = DefiningConstraints::new(&self.variables_defined, &self.constraints);
+		for output in &self.variables_defined {
+			output.install_definitions(&group);
+		}
+		Vec::new()
+	}
 }
 
 #[cfg(test)]
 mod tests {
+	use crate::IntVal;
 	use expect_test::expect;
 
 	use super::*;
+
+	#[test]
+	fn completion_updates_shared_definitions_once_and_keeps_occurrences() {
+		let mut model = NanoZinc::default();
+		let native = shackle_ir::FunctionId::new(1);
+		let fallback = shackle_ir::FunctionId::new(2);
+		model.push_pending();
+		let a = model.add_var_bool(true);
+		let b = model.add_var_bool(true);
+		model.add_constraint(native, [a.clone(), b.clone()], [], true);
+		model.add_constraint(fallback, [a.clone()], [], true);
+		model.pop_pending();
+		let group = a.defining_constraints().unwrap();
+		model.add_constraint(native, [a.clone()], [], true);
+		model.add_constraint(native, [a.clone()], [], true);
+		model.add_constraint(native, [b.clone()], [], false);
+		let mut visits = 0;
+		assert_eq!(
+			model.complete_delayed_constraints(|call| {
+				visits += 1;
+				// Both operations would deadlock if completion held these locks.
+				let _ = a.defining_constraints();
+				assert_eq!(group.constraints().count(), 2);
+				call.function == native
+			}),
+			3
+		);
+		assert_eq!(visits, 4);
+		assert!(group.same_group(&b.defining_constraints().unwrap()));
+		let calls: Vec<_> = group.constraints().collect();
+		assert!(!calls[0].is_delayed);
+		assert!(calls[1].is_delayed);
+		assert_eq!(model.delayed_constraints_snapshot().len(), 1);
+		assert_eq!(
+			model
+				.items()
+				.filter(|item| matches!(item, Item::Constraint(_)))
+				.count(),
+			3
+		);
+		assert_eq!(
+			model.complete_delayed_constraints(|call| call.function == native),
+			0
+		);
+	}
+
+	#[test]
+	fn completion_panic_does_not_partially_complete_the_model() {
+		let mut model = NanoZinc::default();
+		for _ in 0..2 {
+			model.add_constraint(shackle_ir::FunctionId::new(1), [], [], true);
+		}
+		let mut calls = 0;
+		let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			model.complete_delayed_constraints(|_| {
+				calls += 1;
+				assert!(calls < 2);
+				true
+			})
+		}));
+		assert!(result.is_err());
+		assert_eq!(model.delayed_constraints_snapshot().len(), 2);
+	}
+
+	#[test]
+	fn delayed_discovery_terminates_on_cyclic_input_groups() {
+		let mut model = NanoZinc::default();
+		let function = shackle_ir::FunctionId::new(1);
+		model.push_pending();
+		let a = model.add_var_bool(true);
+		model.push_pending();
+		let b = model.add_var_bool(true);
+		model.add_constraint(function, [a.clone(), b.clone()], [], true);
+		model.pop_pending();
+		model.add_constraint(function, [a.clone(), b.clone()], [], true);
+		model.pop_pending();
+		assert_eq!(model.delayed_constraints_snapshot().len(), 2);
+		// Arbitrary cycles still need explicit breaking; discovery is not a GC.
+		a.defining_constraints()
+			.unwrap()
+			.replace(&[a.clone()].into_iter().collect(), &[]);
+		b.defining_constraints()
+			.unwrap()
+			.replace(&[b.clone()].into_iter().collect(), &[]);
+	}
+
+	#[test]
+	fn replacement_membership_retains_all_kinds_and_cleans_removed_outputs() {
+		let mut model = NanoZinc::default();
+		model.push_pending();
+		let domain: Value = [IntVal::Int(1)..=IntVal::Int(3)].into_iter().collect();
+		let domain_weak = domain.downgrade();
+		let vars = vec![
+			model.add_var_bool(true),
+			model.add_var_int(domain.clone(), true),
+			model.add_var_float(crate::value::FLOAT_SET_INF.clone(), true),
+			model.add_var_set_of_int(domain.clone(), true),
+		];
+		model.add_constraint(
+			shackle_ir::FunctionId::new(1),
+			vars.iter().cloned(),
+			[],
+			true,
+		);
+		model.pop_pending();
+		let weak: Vec<_> = vars.iter().map(Value::downgrade).collect();
+		let group = vars[0].defining_constraints().unwrap();
+		let outputs = vars.into_iter().collect();
+		group.replace(&outputs, &[]);
+		drop((domain, outputs));
+		assert!(weak.iter().all(|v| v.is_alive()));
+		assert_eq!(group.constraints().count(), 0);
+		drop(group);
+		assert!(weak.iter().all(|v| !v.is_alive()));
+		assert!(!domain_weak.is_alive());
+	}
+
+	#[test]
+	fn group_replacement_coexists_with_concurrent_revival() {
+		let mut model = NanoZinc::default();
+		model.push_pending();
+		let a = model.add_var_bool(true);
+		let b = model.add_var_bool(true);
+		model.add_constraint(
+			shackle_ir::FunctionId::new(1),
+			[a.clone(), b.clone()],
+			[],
+			true,
+		);
+		model.pop_pending();
+		let group = a.defining_constraints().unwrap();
+		let weak = b.downgrade();
+		drop(b);
+		std::thread::scope(|scope| {
+			let _ = scope.spawn(|| {
+				for _ in 0..1000 {
+					drop(weak.upgrade().unwrap());
+				}
+			});
+			for _ in 0..100 {
+				let outputs = group.outputs().into_iter().collect();
+				group.replace(&outputs, &[]);
+			}
+		});
+		drop((a, group));
+		assert!(!weak.is_alive());
+	}
 
 	#[test]
 	fn definition_handles_preserve_group_identity() {
@@ -759,7 +1185,7 @@ mod tests {
 		];
 		let weak: Vec<_> = values.iter().map(Value::downgrade).collect();
 		let function = shackle_ir::FunctionId::new(1);
-		model.add_constraint(function, values.iter().cloned(), []);
+		model.add_constraint(function, values.iter().cloned(), [], false);
 		model.pop_pending();
 		assert!(model.items().all(|item| matches!(item, Item::Variable(_))));
 		let handles: Vec<_> = values
@@ -791,7 +1217,12 @@ mod tests {
 		let annotation_id = shackle_ir::AnnotationId::new(1);
 		let nested: Value = [Value::from_iter([b.clone()])].into_iter().collect();
 		let annotation = Value::new_annotation(annotation_id, [a.clone(), b.clone()]);
-		model.add_constraint(shackle_ir::FunctionId::new(1), [nested], [annotation]);
+		model.add_constraint(
+			shackle_ir::FunctionId::new(1),
+			[nested],
+			[annotation],
+			false,
+		);
 		model.pop_pending();
 		let definitions = a.defining_constraints().unwrap();
 		drop((a, b, model));
@@ -870,6 +1301,7 @@ mod tests {
 			shackle_ir::FunctionId::new(1),
 			values.iter().cloned().chain([input.clone()]),
 			[],
+			false,
 		);
 		model.pop_pending();
 		drop(input);
@@ -907,7 +1339,7 @@ mod tests {
 		let outer: Value = [inner].into_iter().collect();
 		let annotation =
 			Value::new_annotation(shackle_ir::AnnotationId::new(1), [a.clone(), b.clone()]);
-		model.add_constraint(shackle_ir::FunctionId::new(1), [outer], [annotation]);
+		model.add_constraint(shackle_ir::FunctionId::new(1), [outer], [annotation], false);
 		model.pop_pending();
 		drop(b);
 		assert!(weak_b.upgrade().is_some());
@@ -930,12 +1362,14 @@ mod tests {
 			shackle_ir::FunctionId::new(1),
 			[outer.clone(), inner.clone()],
 			[],
+			false,
 		);
 		model.pop_pending();
 		model.add_constraint(
 			shackle_ir::FunctionId::new(1),
 			[outer.clone(), inner.clone()],
 			[],
+			false,
 		);
 		model.pop_pending();
 		drop((outer, inner, model));
@@ -951,7 +1385,12 @@ mod tests {
 		let b = model.add_var_bool(true);
 		let weak_a = a.downgrade();
 		let weak_b = b.downgrade();
-		model.add_constraint(shackle_ir::FunctionId::new(1), [a.clone(), b.clone()], []);
+		model.add_constraint(
+			shackle_ir::FunctionId::new(1),
+			[a.clone(), b.clone()],
+			[],
+			false,
+		);
 		model.pop_pending();
 		model.retain_domain(&a);
 		drop(a);
@@ -970,7 +1409,12 @@ mod tests {
 		let b = model.add_var_bool(true);
 		let weak_a = a.downgrade();
 		let weak_b = b.downgrade();
-		model.add_constraint(shackle_ir::FunctionId::new(1), [a.clone(), b.clone()], []);
+		model.add_constraint(
+			shackle_ir::FunctionId::new(1),
+			[a.clone(), b.clone()],
+			[],
+			false,
+		);
 		model.pop_pending();
 		model.retain_domain(&a);
 		drop((a, b));
@@ -999,7 +1443,12 @@ mod tests {
 		let a = model.add_var_bool(true);
 		let b = model.add_var_bool(true);
 		let weak = b.downgrade();
-		model.add_constraint(shackle_ir::FunctionId::new(1), [a.clone(), b.clone()], []);
+		model.add_constraint(
+			shackle_ir::FunctionId::new(1),
+			[a.clone(), b.clone()],
+			[],
+			false,
+		);
 		model.pop_pending();
 		std::thread::scope(|scope| {
 			for _ in 0..4 {
@@ -1023,7 +1472,12 @@ mod tests {
 		let a = model.add_var_bool(true);
 		let b = model.add_var_bool(true);
 		let weak = b.downgrade();
-		model.add_constraint(shackle_ir::FunctionId::new(1), [a.clone(), b.clone()], []);
+		model.add_constraint(
+			shackle_ir::FunctionId::new(1),
+			[a.clone(), b.clone()],
+			[],
+			false,
+		);
 		model.pop_pending();
 		drop(b);
 		std::thread::scope(|scope| {
@@ -1065,11 +1519,11 @@ mod tests {
 		model.push_pending();
 		let a = model.add_var_bool(true);
 		let b = model.add_var_bool(true);
-		model.add_constraint(function_id, [a.clone(), b.clone()], []);
+		model.add_constraint(function_id, [a.clone(), b.clone()], [], false);
 		model.pop_pending();
 		model.push_pending();
 		let c = model.add_var_bool(true);
-		model.add_constraint(function_id, [c.clone()], []);
+		model.add_constraint(function_id, [c.clone()], [], false);
 		model.pop_pending();
 		drop(b);
 		let expected = expect![[r#"

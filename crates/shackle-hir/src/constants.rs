@@ -81,6 +81,7 @@ id_registry!(
 	mzn_deprecated,
 	mzn_forward_annotations,
 	mzn_no_remove,
+	mzn_delayed,
 );
 
 id_registry!(

@@ -194,7 +194,11 @@ impl<'db, Dst: Marker, Src: Marker> Inliner<'db, Dst, Src> {
 		body: &Expression<'db, Src>,
 	) -> bool {
 		matches!(self.mode, Mode::Annotated)
-			&& (self.annotated(model, f, self.ids.annotations.mzn_inline) || is_macro_call(body))
+			&& (self.annotated(model, f, self.ids.annotations.mzn_inline)
+				// A delayed predicate must reach the runtime even when its
+				// decomposition is just a forwarding call.
+				|| (is_macro_call(body)
+					&& !self.annotated(model, f, self.ids.annotations.mzn_delayed)))
 	}
 
 	/// Run `fold` on (a part of) the function `f`, keeping the names of its

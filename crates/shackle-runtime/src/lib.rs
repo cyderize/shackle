@@ -246,10 +246,27 @@ impl<'a> Interpreter<'a> {
 		function: FunctionId,
 		arguments: &[Value],
 	) -> Result<Value, RuntimeError> {
+		self.eval_with_annotations(function, arguments, Vec::new(), false)
+	}
+
+	fn eval_with_annotations(
+		&mut self,
+		function: FunctionId,
+		arguments: &[Value],
+		annotations: Vec<Value>,
+		constraint: bool,
+	) -> Result<Value, RuntimeError> {
 		if self.state == InterpreterState::Aborted {
 			return Err(RuntimeError::already_aborted());
 		}
 		self.start_execution()?;
+		let Some(entry) = self.program.functions[function].body.keys().next() else {
+			self.state = InterpreterState::Aborted;
+			return Err(RuntimeError {
+				kind: RuntimeErrorKind::DelayedCall("cannot evaluate a bodyless predicate".into()),
+				stack_trace: Vec::new(),
+			});
+		};
 		let old_state = self.state;
 		self.state = InterpreterState::Running;
 		let old_pc = self.pc;
@@ -260,7 +277,7 @@ impl<'a> Interpreter<'a> {
 				return_slot,
 				output_slot: false,
 				halt_on_return: true,
-				annotations: Vec::new(),
+				annotations,
 				nanozinc_pending_count: 0,
 			},
 			self.program.functions[function].slot_count,
@@ -271,11 +288,20 @@ impl<'a> Interpreter<'a> {
 		}
 		self.pc = Address {
 			function,
-			instruction: self.program.functions[function].body.keys().next().unwrap(),
+			instruction: entry,
 		};
 		self.state = InterpreterState::Running;
+		let mut last_address = self.pc;
 		while self.state == InterpreterState::Running {
+			last_address = self.pc;
 			self.step()?;
+		}
+		if constraint && self.stack[return_slot] != Value::from(true) {
+			self.state = InterpreterState::Aborted;
+			return Err(RuntimeError {
+				kind: RuntimeErrorKind::ConstraintFalse,
+				stack_trace: self.stack.trace(self.program, last_address),
+			});
 		}
 		assert_eq!(self.pc, old_pc);
 		self.state = old_state;
@@ -429,8 +455,12 @@ impl<'a> Interpreter<'a> {
 							.iter()
 							.map(|arg| self.eval_value(arg))
 							.collect::<Vec<_>>();
-						self.nanozinc_mut()
-							.add_constraint(c.function, args, annotations);
+						self.nanozinc_mut().add_constraint(
+							c.function,
+							args,
+							annotations,
+							c.kind == shackle_ir::CallType::Delayed,
+						);
 					}
 					shackle_ir::CallType::Function => {
 						let arguments: Vec<_> =
@@ -735,6 +765,63 @@ impl<'a> Interpreter<'a> {
 	/// Get the output streams
 	pub fn output(&mut self) -> &mut dyn IoStreams {
 		self.output.as_mut()
+	}
+
+	/// Evaluate one batch of delayed calls, including shared defining constraints.
+	///
+	/// Calls emitted during this batch wait for the next invocation. Replacements
+	/// retain their original owner and annotations. Execution errors permanently
+	/// abort the interpreter, as with ordinary evaluation.
+	pub fn evaluate_delayed_constraints(&mut self) -> Result<(), RuntimeError> {
+		if self.state == InterpreterState::Aborted {
+			return Err(RuntimeError::already_aborted());
+		}
+		if self.call_frame_count() != 0 || self.nanozinc.has_pending() {
+			return Err(RuntimeError {
+				kind: RuntimeErrorKind::DelayedCall(
+					"evaluation requires no active calls or pending definitions".into(),
+				),
+				stack_trace: Vec::new(),
+			});
+		}
+		self.start_execution()?;
+		let owners = self.nanozinc.delayed_owners();
+		for owner in owners {
+			let mut outputs = owner.outputs.clone();
+			let mut replacements = Vec::new();
+			for call in &owner.constraints {
+				if !call.is_delayed {
+					replacements.push(vec![call.clone()]);
+					continue;
+				}
+				self.nanozinc.begin_delayed_capture();
+				let result = self.eval_with_annotations(
+					call.function,
+					&call.arguments,
+					call.annotations.clone(),
+					true,
+				);
+				if let Err(err) = result {
+					self.nanozinc.discard_delayed_capture();
+					// The error already owns its trace. Drop failed call frames so
+					// their values do not keep unfinished captures alive.
+					while self.call_frame_count() != 0 {
+						let _ = self.stack.pop_call_frame();
+					}
+					return Err(err);
+				}
+				let captured = self.nanozinc.finish_delayed_capture();
+				if owner.group.is_some() {
+					outputs.extend(captured.variables_defined);
+					replacements.push(captured.constraints);
+				} else {
+					replacements.push(captured.install());
+				}
+			}
+			self.nanozinc
+				.commit_delayed_owner(owner, replacements, outputs);
+		}
+		Ok(())
 	}
 }
 
@@ -1550,3 +1637,6 @@ any: x = foo();
 		.assert_eq(&interpreter.nanozinc_mut().print(&program));
 	}
 }
+
+#[cfg(test)]
+mod delayed_tests;

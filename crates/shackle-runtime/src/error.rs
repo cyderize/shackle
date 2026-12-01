@@ -41,6 +41,9 @@ pub struct ValueError {
 /// The reason interpretation stopped.
 #[derive(Error, Debug, PartialEq, Eq, Clone)]
 pub enum RuntimeErrorKind {
+	/// A delayed call could not be entered in the current context.
+	#[error("Invalid delayed call: {0}")]
+	DelayedCall(String),
 	/// External inputs have not been bound; execution has not started.
 	#[error("Missing inputs: {}", .0.join(", "))]
 	MissingInputs(Vec<String>),

@@ -393,7 +393,7 @@ function bool: 'mzn_array_access_valid<int, set of int, int>'(int: idx, set of i
 					} in (_DECL_11, _DECL_12)
 				endif;
 			bool: _DECL_30 = _DECL_29.1;
-			bool: _DECL_31 = mzn_add_warning(_DECL_29.2);
+			bool: _DECL_31 = trace_warn("undefined", _DECL_29.2);
 			bool: _DECL_32 = 'forall<array [int] of bool>'([_DECL_30, _DECL_31]);
 			bool: _DECL_33 = 'forall<array [int] of bool>'([_DECL_32]);
 			bool: _DECL_34 = if _DECL_33 then false else false endif;
@@ -513,7 +513,7 @@ function bool: 'mzn_array_access_valid_root<int, set of int, int>'(
 								_DECL_2,
 							])
 						endif;
-					constraint mzn_add_warning(_DECL_8);
+					constraint trace_warn("undefined", _DECL_8);
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -680,7 +680,7 @@ function int: 'min_root<set of int>'(
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("minimum of an empty set is undefined");
+					constraint trace_warn("undefined", "minimum of an empty set is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -765,7 +765,7 @@ function bool: 'mzn_slice_valid_root<set of int, set of int, int>'(
 											_DECL_2,
 										])
 									endif;
-								constraint mzn_add_warning(_DECL_8);
+								constraint trace_warn("undefined", _DECL_8);
 								constraint false;
 								constraint true;
 							} in mzn_root
@@ -898,7 +898,7 @@ function int: 'mod_root<int, int>'(int: x, int: y) :: promise_total =
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("modulus by zero is undefined");
+					constraint trace_warn("undefined", "modulus by zero is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -912,7 +912,7 @@ function int: 'div_root<int, int>'(int: x, int: y) :: promise_total =
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("division by zero is undefined");
+					constraint trace_warn("undefined", "division by zero is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -936,7 +936,7 @@ function int: 'max_root<set of int>'(
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("maximum of an empty set is undefined");
+					constraint trace_warn("undefined", "maximum of an empty set is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -952,7 +952,8 @@ function tuple(bool, int): 'max<set of int>'(set of int: s) :: promise_total =
 				true
 			else
 				let {
-					bool: _DECL_1 = mzn_add_warning("maximum of an empty set is undefined");
+					bool: _DECL_1 =
+						 trace_warn("undefined", "maximum of an empty set is undefined");
 					bool: _DECL_2 = 'forall<array [int] of bool>'([_DECL_1]);
 					bool: _DECL_3 = if _DECL_2 then false else false endif;
 				} in 'forall<array [int] of bool>'([_DECL_1, _DECL_3])
@@ -976,7 +977,8 @@ function tuple(bool, int): 'min<set of int>'(set of int: s) :: promise_total =
 				true
 			else
 				let {
-					bool: _DECL_1 = mzn_add_warning("minimum of an empty set is undefined");
+					bool: _DECL_1 =
+						 trace_warn("undefined", "minimum of an empty set is undefined");
 					bool: _DECL_2 = 'forall<array [int] of bool>'([_DECL_1]);
 					bool: _DECL_3 = if _DECL_2 then false else false endif;
 				} in 'forall<array [int] of bool>'([_DECL_1, _DECL_3])
@@ -1066,7 +1068,7 @@ function array [
 				let {
 					string: _DECL_13 = '++'("Cannot destructure value using ", name);
 					string: _DECL_14 = '++'(_DECL_13, "(...).");
-					constraint mzn_add_warning(_DECL_14);
+					constraint trace_warn("undefined", _DECL_14);
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -1226,7 +1228,8 @@ function bool: 'max<array [int] of bool>'(array [int] of bool: x) :: promise_tot
 				true
 			else
 				let {
-					bool: _DECL_1 = mzn_add_warning("maximum of an empty array is undefined");
+					bool: _DECL_1 =
+						trace_warn("undefined", "maximum of an empty array is undefined");
 					bool: _DECL_2 = 'forall<array [int] of bool>'([_DECL_1]);
 					bool: _DECL_3 = if _DECL_2 then false else false endif;
 				} in 'forall<array [int] of bool>'([_DECL_1, _DECL_3])
@@ -1270,7 +1273,7 @@ function int: arg_max_root(array [int] of bool: xs) :: promise_total =
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("arg_max of an empty array is undefined");
+					constraint trace_warn("undefined", "arg_max of an empty array is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root

@@ -130,7 +130,7 @@ pub fn eval_builtin(
 		Builtin::Binomial { n, p } => {
 			binomial(n, p).map_err(RuntimeErrorKind::InvalidDistribution)?
 		}
-		Builtin::Warn(message) => {
+		Builtin::Warn { kind: _, message } => {
 			writeln!(interpreter.output.stderr(), "Warning: {}", message.as_str())
 				.expect("failed to write interpreter diagnostic");
 			true.into()

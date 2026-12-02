@@ -174,6 +174,8 @@ pub enum Instruction {
 pub struct Function {
 	/// Function name
 	pub name: StringId,
+	/// One flag per parameter: true for Boolean scalars and arrays of Booleans.
+	pub boolean_parameters: Vec<bool>,
 	/// Number of slots
 	pub slot_count: usize,
 	/// Whether the function is ::promise_total
@@ -326,6 +328,8 @@ pub enum Identifier {
 pub struct Annotation {
 	/// The name of the annotation
 	pub name: StringId,
+	/// One flag per parameter: true for Boolean scalars and arrays of Booleans.
+	pub boolean_parameters: Vec<bool>,
 }
 
 /// An annotation ID

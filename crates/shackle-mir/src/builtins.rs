@@ -201,8 +201,13 @@ pub enum Builtin<T> {
 	},
 
 	/// Emit a warning
-	#[name(mzn_add_warning)]
-	Warn(T),
+	#[name(trace_warn)]
+	Warn {
+		/// The kind of warning
+		kind: T,
+		/// The warning message
+		message: T,
+	},
 
 	/// Trace expression
 	#[name(trace_exp)]

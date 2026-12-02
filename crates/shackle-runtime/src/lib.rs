@@ -1479,7 +1479,10 @@ any: x = foo();
 		let mut interpreter = Interpreter::with_output(&program, MemoryStreams::default());
 		let result = crate::builtin::eval_builtin(
 			&mut interpreter,
-			shackle_ir::Builtin::Warn(Value::from("careful")),
+			shackle_ir::Builtin::Warn {
+				kind: Value::from("warning"),
+				message: Value::from("careful"),
+			},
 		);
 		assert_eq!(result.unwrap(), true.into());
 		expect![[r#"

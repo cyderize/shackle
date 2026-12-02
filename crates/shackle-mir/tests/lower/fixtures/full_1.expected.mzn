@@ -32,7 +32,7 @@ function int: 'div_root<int, int>'(int: x, int: y) :: promise_total =
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("division by zero is undefined");
+					constraint trace_warn("undefined", "division by zero is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -51,7 +51,7 @@ function int: 'mod_root<int, int>'(int: x, int: y) :: promise_total =
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("modulus by zero is undefined");
+					constraint trace_warn("undefined", "modulus by zero is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -72,7 +72,7 @@ function int: 'min_root<set of int>'(
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("minimum of an empty set is undefined");
+					constraint trace_warn("undefined", "minimum of an empty set is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root
@@ -96,7 +96,7 @@ function int: 'max_root<set of int>'(
 				mzn_root
 			else
 				let {
-					constraint mzn_add_warning("maximum of an empty set is undefined");
+					constraint trace_warn("undefined", "maximum of an empty set is undefined");
 					constraint false;
 					constraint true;
 				} in mzn_root

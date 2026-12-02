@@ -183,6 +183,7 @@ impl Model {
 			output_types: output,
 			enable_stats: false,
 			all_solutions: false,
+			free_search: false,
 			time_limit: None,
 			minizinc_args: Vec::new(),
 			target,
@@ -248,6 +249,7 @@ pub struct Program {
 	// run() options
 	enable_stats: bool,
 	all_solutions: bool,
+	free_search: bool,
 	time_limit: Option<Duration>,
 	minizinc_args: Vec<OsString>,
 	target: CompileTarget,
@@ -558,6 +560,13 @@ impl Program {
 	/// Legacy MiniZinc targets forward `--all-solutions` with its native semantics.
 	pub fn with_all_solutions(mut self, all: bool) -> Self {
 		self.all_solutions = all;
+		self
+	}
+
+	/// Allow solver-directed search instead of requiring the model's search order.
+	/// FZnSO runs with solve annotations follow their order by default.
+	pub fn with_free_search(mut self, free: bool) -> Self {
+		self.free_search = free;
 		self
 	}
 

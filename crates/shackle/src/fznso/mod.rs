@@ -170,6 +170,9 @@ impl Program {
 		};
 		let optimising = !adapter.model.objective_ident().is_empty();
 		let mut options = Vec::new();
+		if self.free_search || adapter.model.objective_annotation_len() > 0 {
+			options.push(("fixed_search", OwnedValue::Bool(!self.free_search)));
+		}
 		if self.all_solutions {
 			options.push(("all_solutions", OwnedValue::Bool(true)));
 		}

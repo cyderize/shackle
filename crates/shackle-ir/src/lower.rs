@@ -37,8 +37,19 @@ pub fn lower_model(db: &dyn Db, model: &shackle_mir::Model) -> Program {
 
 	for (i, function) in model.functions.iter() {
 		let name = ctx.alloc_string(function.name);
+		let boolean_parameters = function
+			.parameters
+			.iter()
+			.map(|p| {
+				let ty = function.data[*p].ty;
+				ty.is_bool(db)
+					|| (ty.is_array(db)
+						&& ty.elem_ty(db).is_some_and(|element| element.is_bool(db)))
+			})
+			.collect();
 		let idx = ctx.functions.insert(Function {
 			name,
+			boolean_parameters,
 			origins: ArenaMap::new(),
 			slot_count: 0,
 			promise_total: function
@@ -52,7 +63,19 @@ pub fn lower_model(db: &dyn Db, model: &shackle_mir::Model) -> Program {
 
 	for (i, annotation) in model.annotations.iter() {
 		let name = ctx.alloc_string(annotation.name);
-		let idx = ctx.annotations.insert(Annotation { name });
+		let boolean_parameters = annotation
+			.parameters
+			.iter()
+			.map(|(_, p)| {
+				p.ty.is_bool(db)
+					|| (p.ty.is_array(db)
+						&& p.ty.elem_ty(db).is_some_and(|element| element.is_bool(db)))
+			})
+			.collect();
+		let idx = ctx.annotations.insert(Annotation {
+			name,
+			boolean_parameters,
+		});
 		ctx.annotation_map.insert(i, idx);
 	}
 

@@ -507,12 +507,11 @@ impl NanoZinc {
 							&mut constraints,
 							"constraint {}({}){};",
 							program.strings[program.functions[constraint.function].name],
-							constraint
-								.arguments
-								.iter()
-								.map(|arg| self.print_value(program, arg.clone()))
-								.collect::<Vec<_>>()
-								.join(", "),
+							self.print_arguments(
+								program,
+								&constraint.arguments,
+								&program.functions[constraint.function].boolean_parameters
+							),
 							constraint
 								.annotations
 								.iter()
@@ -533,14 +532,18 @@ impl NanoZinc {
 					}
 					writeln!(
 						&mut constraints,
-						"constraint {}({});",
+						"constraint {}({}){};",
 						program.strings[program.functions[constraint.function].name],
+						self.print_arguments(
+							program,
+							&constraint.arguments,
+							&program.functions[constraint.function].boolean_parameters
+						),
 						constraint
-							.arguments
+							.annotations
 							.iter()
-							.map(|arg| self.print_value(program, arg.clone()))
-							.collect::<Vec<_>>()
-							.join(", ")
+							.map(|ann| format!(" :: {}", self.print_value(program, ann.clone())))
+							.collect::<String>()
 					)
 					.unwrap();
 				}
@@ -576,7 +579,35 @@ impl NanoZinc {
 		s
 	}
 
+	fn print_arguments(
+		&self,
+		program: &shackle_ir::Program,
+		arguments: &[Value],
+		booleans: &[bool],
+	) -> String {
+		assert_eq!(
+			arguments.len(),
+			booleans.len(),
+			"IR parameter metadata must match call arity"
+		);
+		arguments
+			.iter()
+			.zip(booleans)
+			.map(|(arg, boolean)| self.print_typed_value(program, arg.clone(), *boolean))
+			.collect::<Vec<_>>()
+			.join(", ")
+	}
+
 	fn print_value(&self, program: &shackle_ir::Program, value: Value) -> String {
+		self.print_typed_value(program, value, false)
+	}
+
+	fn print_typed_value(
+		&self,
+		program: &shackle_ir::Program,
+		value: Value,
+		boolean: bool,
+	) -> String {
 		match value.deref() {
 			DataView::BoolVar(v) => format!("_X_INTRODUCED_{}", v.ident()),
 			DataView::IntVar(v) => format!("_X_INTRODUCED_{}", v.ident()),
@@ -590,28 +621,35 @@ impl NanoZinc {
 				} else {
 					format!(
 						"({})",
-						a.arguments
-							.iter()
-							.map(|arg| self.print_value(program, arg.clone()))
-							.collect::<Vec<_>>()
-							.join(", ")
+						self.print_arguments(
+							program,
+							a.arguments,
+							&program.annotations[a.annotation].boolean_parameters
+						)
 					)
 				}
 			),
+			DataView::Int(int_val) if boolean => {
+				assert!(
+					int_val == 0.into() || int_val == 1.into(),
+					"invalid Boolean argument"
+				);
+				(int_val == 1.into()).to_string()
+			}
 			DataView::Int(int_val) => format!("{}", int_val),
 			DataView::Float(float_val) => format!("{}", float_val),
 			DataView::Seq(seq_view) => format!(
 				"[{}]",
 				seq_view
 					.iter()
-					.map(|v| self.print_value(program, v.clone()))
+					.map(|v| self.print_typed_value(program, v.clone(), boolean))
 					.collect::<Vec<_>>()
 					.join(", ")
 			),
 			DataView::Set(set) => format!(
 				"{{{}}}",
 				set.values()
-					.map(|v| self.print_value(program, v.clone()))
+					.map(|v| self.print_typed_value(program, v.clone(), boolean))
 					.collect::<Vec<_>>()
 					.join(", ")
 			),
@@ -1531,6 +1569,7 @@ mod tests {
 		};
 		let name = program.strings.insert("f".to_owned());
 		let _ = program.functions.insert(shackle_ir::Function {
+			boolean_parameters: vec![],
 			name,
 			slot_count: 0,
 			promise_total: false,
@@ -1545,7 +1584,11 @@ mod tests {
 		model.pop_pending();
 		model.push_pending();
 		let c = model.add_var_bool(true);
-		model.add_constraint(function_id, [c.clone()], [], false);
+		program.functions[function_id].boolean_parameters = vec![true, true];
+		let mut unary = program.functions[function_id].clone();
+		unary.boolean_parameters = vec![true];
+		let unary_id = program.functions.insert(unary);
+		model.add_constraint(unary_id, [c.clone()], [], false);
 		model.pop_pending();
 		drop(b);
 		let expected = expect![[r#"

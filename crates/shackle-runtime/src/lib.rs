@@ -856,6 +856,7 @@ mod tests {
 		let _ = body.insert(shackle_ir::Instruction::ReturnRoot);
 		let mut functions = Arena::default();
 		let main = functions.insert(shackle_ir::Function {
+			boolean_parameters: vec![],
 			name,
 			slot_count: 0,
 			promise_total: false,
@@ -872,6 +873,64 @@ mod tests {
 			output_entry_point: main,
 			strings,
 		}
+	}
+
+	#[test]
+	fn boolean_parameter_metadata_formats_predicates_and_unknown_annotations() {
+		let mut db = CompilerDatabase::default();
+		let _ = CompilerSettings::get(&db)
+			.set_ignore_stdlib(&mut db)
+			.to(true);
+		let source = r#"
+			annotation output; annotation promise_total; annotation mzn_forward_annotations; bool: mzn_root = true;
+			test abort(string);
+			annotation custom(bool: b, array[int] of bool: bs, int: n, array[int] of int: ns);
+			annotation wrapper(ann: nested);
+			predicate p(var bool: x, bool: b, array[int] of bool: bs, int: n, array[int] of int: ns);
+			function var bool: make() :: promise_total = let {
+				var bool: x;
+				constraint p(x, false, [true, false], 0, [0, 1]);
+			} in x;
+			var bool: x :: output = make();
+			constraint p(true, true, [false, true], 1, [1, 0]) :: custom(false, [true, false], 0, [1, 0]);
+			solve :: wrapper(custom(true, [false, true], 1, [0, 1])) satisfy;
+		"#;
+		let file = InlineModelFile::new(&db, source.to_owned(), InputLang::MiniZinc).into();
+		let _ = InputFiles::get(&db).set_files(&mut db).to(vec![file]);
+		let ir = shackle_ir::Program::lower_from_mir(&db);
+		let p = ir
+			.functions
+			.iter()
+			.find(|(_, f)| ir.strings[f.name] == "p")
+			.unwrap()
+			.1;
+		assert_eq!(p.boolean_parameters, [true, true, true, false, false]);
+		let custom = ir
+			.annotations
+			.iter()
+			.find(|(_, a)| ir.strings[a.name] == "custom")
+			.unwrap()
+			.1;
+		assert_eq!(custom.boolean_parameters, [true, true, false, false]);
+		let mut interpreter = Interpreter::new(&ir);
+		interpreter.run().unwrap();
+		let printed = interpreter.nanozinc_mut().print(&ir);
+		assert!(
+			printed.contains("p(_X_INTRODUCED_0, false, [true, false], 0, [0, 1])"),
+			"{printed}"
+		);
+		assert!(
+			printed.contains("p(true, true, [false, true], 1, [1, 0])"),
+			"{printed}"
+		);
+		assert!(
+			printed.contains(":: custom(false, [true, false], 0, [1, 0])"),
+			"{printed}"
+		);
+		assert!(
+			printed.contains("wrapper(custom(true, [false, true], 1, [0, 1]))"),
+			"{printed}"
+		);
 	}
 
 	#[test]
@@ -1027,6 +1086,7 @@ mod tests {
 			expression: Expression::Value(slot(2)),
 		});
 		let callee = program.functions.insert(Function {
+			boolean_parameters: vec![],
 			name,
 			slot_count: 2,
 			promise_total: false,
@@ -1058,6 +1118,7 @@ mod tests {
 				});
 			}
 			let caller = program.functions.insert(Function {
+				boolean_parameters: vec![],
 				name,
 				slot_count: 3,
 				promise_total: false,
@@ -1081,6 +1142,7 @@ mod tests {
 		});
 		let _ = body.insert(Instruction::ReturnRoot);
 		let predicate = program.functions.insert(Function {
+			boolean_parameters: vec![],
 			name,
 			slot_count: 1,
 			promise_total: false,
@@ -1105,6 +1167,7 @@ mod tests {
 			expression: Expression::Value(slot(1)),
 		});
 		let caller = program.functions.insert(Function {
+			boolean_parameters: vec![],
 			name,
 			slot_count: 1,
 			promise_total: false,
@@ -1126,9 +1189,10 @@ mod tests {
 
 		let mut program = value_test_program();
 		let string = program.strings.insert(String::from("hello"));
-		let annotation = program
-			.annotations
-			.insert(shackle_ir::Annotation { name: string });
+		let annotation = program.annotations.insert(shackle_ir::Annotation {
+			name: string,
+			boolean_parameters: vec![],
+		});
 		let mut interpreter = Interpreter::new(&program);
 		let slot = SlotId::Absolute(NonZeroU32::new(1).unwrap());
 		interpreter.stack[slot] = Value::from(37);
@@ -1326,6 +1390,7 @@ mod tests {
 			let value = shackle_ir::Value::Literal(Literal::Identifier(Identifier::Slot(slot)));
 			let name = program.strings.insert("define");
 			let predicate = program.functions.insert(Function {
+				boolean_parameters: vec![true],
 				name,
 				slot_count: 1,
 				promise_total: false,
@@ -1355,6 +1420,7 @@ mod tests {
 			});
 			let name = program.strings.insert("total");
 			let total = program.functions.insert(Function {
+				boolean_parameters: vec![],
 				name,
 				slot_count: 1,
 				promise_total: true,
@@ -1367,6 +1433,7 @@ mod tests {
 			});
 			let name = program.strings.insert("wrapper");
 			let wrapper = program.functions.insert(Function {
+				boolean_parameters: vec![],
 				name,
 				slot_count: 0,
 				promise_total: outer_total,

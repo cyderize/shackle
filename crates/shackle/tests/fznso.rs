@@ -45,6 +45,142 @@ fn solutions(source: &str) -> (Status, Vec<std::collections::BTreeMap<String, Va
 
 #[test]
 #[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn all_solutions_enumerates_satisfaction_and_optimal_ties() {
+	let values = RefCell::new(Vec::new());
+	let status = program(
+		"var 1..3: x; constraint let { var 1..2: auxiliary; } in auxiliary >= 1; solve satisfy;",
+	)
+	.with_all_solutions(true)
+	.run(|message| {
+		match message {
+			Message::Solution { assignments, .. } => {
+				values.borrow_mut().push(assignments["x"].clone())
+			}
+			Message::Statistic(_) => panic!("statistics were not requested"),
+			_ => {}
+		}
+		Ok(())
+	})
+	.unwrap();
+	assert_eq!(status, Status::AllSolutions);
+	let mut values = values.into_inner();
+	values.sort_by_key(|v| v.to_string());
+	assert_eq!(
+		values,
+		[Value::Integer(1), Value::Integer(2), Value::Integer(3)]
+	);
+
+	let best = RefCell::new(std::collections::BTreeSet::new());
+	let status = program("var 1..2: x; var 1..2: y; solve maximize x;")
+		.with_all_solutions(true)
+		.run(|message| {
+			if let Message::Solution { assignments, .. } = message {
+				if assignments["x"] == Value::Integer(2) {
+					best.borrow_mut().insert(assignments["y"].to_string());
+				}
+			}
+			Ok(())
+		})
+		.unwrap();
+	assert_eq!(status, Status::Optimal);
+	assert_eq!(
+		best.into_inner(),
+		["1".to_owned(), "2".to_owned()].into_iter().collect()
+	);
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn statistics_surround_solutions_and_include_final_solver_counters() {
+	let events = RefCell::new(Vec::new());
+	let final_stats = RefCell::new(std::collections::BTreeMap::new());
+	let status = program("var 1..3: x; solve satisfy;")
+		.with_all_solutions(true)
+		.with_statistics(true)
+		.run(|message| {
+			match message {
+				Message::Statistic(stats) => {
+					events.borrow_mut().push('T');
+					*final_stats.borrow_mut() = stats
+						.iter()
+						.map(|(n, v)| (n.to_string(), v.clone()))
+						.collect();
+				}
+				Message::Solution { .. } => events.borrow_mut().push('S'),
+				_ => {}
+			}
+			Ok(())
+		})
+		.unwrap();
+	assert_eq!(status, Status::AllSolutions);
+	assert_eq!(*events.borrow(), ['T', 'S', 'T', 'S', 'T', 'S', 'T']);
+	let stats = final_stats.borrow();
+	assert_eq!(stats["solutions"].as_i64(), Some(3));
+	assert!(stats["solve_time"].as_f64().unwrap() >= 0.0);
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn infeasible_and_interrupted_searches_still_report_final_statistics() {
+	for (source, interrupted) in [
+		(
+			"var 1..2: x; var 1..2: y; constraint x < y; constraint y < x; solve satisfy;",
+			false,
+		),
+		("var 1..1000000: x; solve satisfy;", true),
+	] {
+		let mut p = program(source)
+			.with_statistics(true)
+			.with_all_solutions(true);
+		if interrupted {
+			p = p.with_time_limit(std::time::Duration::from_millis(1));
+		}
+		let final_stats = RefCell::new(Vec::new());
+		let status = p
+			.run(|message| {
+				if let Message::Statistic(stats) = message {
+					*final_stats.borrow_mut() = stats
+						.iter()
+						.map(|(n, v)| (n.to_string(), v.clone()))
+						.collect();
+				}
+				Ok(())
+			})
+			.unwrap();
+		if interrupted {
+			assert!(matches!(status, Status::Satisfied | Status::Unknown));
+		} else {
+			assert_eq!(status, Status::Infeasible);
+		}
+		assert!(
+			final_stats
+				.borrow()
+				.iter()
+				.any(|(name, _)| name == "solve_time")
+		);
+	}
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn statistics_callback_errors_cancel_the_worker() {
+	let err = program("var 1..1000000: x; solve satisfy;")
+		.with_all_solutions(true)
+		.with_statistics(true)
+		.run(|message| {
+			if matches!(message, Message::Statistic(_)) {
+				return Err(shackle::Error::Solver {
+					message: "statistics callback stopped".into(),
+				});
+			}
+			Ok(())
+		})
+		.unwrap_err();
+	assert!(err.to_string().contains("statistics callback stopped"));
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
 fn scalar_reification_and_repeated_runs() {
 	let mut p =
 		program("var 1..5: x; var bool: b; constraint b <-> (x = 3); constraint b; solve satisfy;");

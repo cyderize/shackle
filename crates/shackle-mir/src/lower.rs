@@ -847,7 +847,7 @@ pub fn lower_from_thir<'db>(db: &'db dyn Db, m: &'db shackle_thir::Model<'db>) -
 					_ => None,
 				})
 				.collect(),
-			output: m[*param].annotations().has(m, ids.annotations.output),
+			in_solution: m[*param].annotations().has(m, ids.annotations.output),
 			origin: m[*param].origin(),
 		});
 		let _ = ctx.global_resolutions.insert((*param).into(), idx.into());
@@ -867,7 +867,7 @@ pub fn lower_from_thir<'db>(db: &'db dyn Db, m: &'db shackle_thir::Model<'db>) -
 					_ => None,
 				})
 				.collect(),
-			output: m[*var].annotations().has(m, ids.annotations.output)
+			in_solution: m[*var].annotations().has(m, ids.annotations.output)
 				|| global_vars.output_only_variables.contains(var),
 			origin: m[*var].origin(),
 		});
@@ -883,7 +883,7 @@ pub fn lower_from_thir<'db>(db: &'db dyn Db, m: &'db shackle_thir::Model<'db>) -
 			ty: m[obj].ty(),
 			annotations: Vec::new(),
 			origin: m[obj].origin(),
-			output: false,
+			in_solution: false,
 		});
 		let _ = ctx.global_resolutions.insert(obj.into(), idx.into());
 	}

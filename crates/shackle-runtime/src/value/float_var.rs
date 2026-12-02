@@ -14,7 +14,7 @@ pub struct FloatVar {
 	domain: Option<Value>,
 	alias: Option<Value>,
 	defining_constraints: DefiningConstraints,
-	output: bool,
+	in_solution: bool,
 	solution_value: Option<Value>,
 }
 
@@ -102,14 +102,14 @@ impl FloatVar {
 		self.defining_constraints = defining_constraints;
 	}
 
-	/// Get the output flag of the variable.
-	pub fn output(&self) -> bool {
-		self.output
+	/// Whether this variable is required in the solver's solution.
+	pub fn in_solution(&self) -> bool {
+		self.in_solution
 	}
 
-	/// Set the output flag of the variable.
-	pub fn set_output(&mut self, output: bool) {
-		self.output = output;
+	/// Set whether this variable is required in the solver's solution.
+	pub fn set_in_solution(&mut self, in_solution: bool) {
+		self.in_solution = in_solution;
 	}
 
 	/// Get the solution value of the variable.
@@ -149,7 +149,7 @@ impl Value {
 					domain: Some(domain),
 					alias: None,
 					defining_constraints: DefiningConstraints::default(),
-					output: false,
+					in_solution: false,
 					solution_value: None,
 				})]
 				.into_iter(),

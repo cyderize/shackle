@@ -337,7 +337,7 @@ fn missing_inputs_and_active_frames_do_not_consume_delayed_calls() {
 		crate::stack::CallFrame {
 			return_address: i.pc,
 			return_slot: crate::stack::SlotIndex::first(),
-			output_slot: false,
+			in_solution_slot: false,
 			halt_on_return: true,
 			annotations: Vec::new(),
 			nanozinc_pending_count: 0,

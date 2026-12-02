@@ -385,8 +385,14 @@ impl NanoZinc {
 		&self.solve
 	}
 
-	/// Set the solve item for the model.
+	/// Set the solve item, including its objective variable in solver solutions.
 	pub fn set_solve(&mut self, solve: Solve) {
+		match &solve {
+			Solve::Minimize { objective, .. } | Solve::Maximize { objective, .. } => {
+				objective.mark_in_solution();
+			}
+			Solve::Satisfy { .. } => {}
+		}
 		self.solve = solve;
 	}
 
@@ -412,7 +418,11 @@ impl NanoZinc {
 									.map(|b| format!("{:?}", b))
 									.unwrap_or_else(|| "bool".to_owned()),
 								v.ident(),
-								if v.output() { " :: output_var" } else { "" }
+								if v.in_solution() {
+									" :: output_var"
+								} else {
+									""
+								}
 							)
 							.unwrap();
 							v.defining_constraints().clone()
@@ -425,7 +435,11 @@ impl NanoZinc {
 									.map(|d| format!("{}", d.as_int_set()))
 									.unwrap_or_else(|| "int".to_owned()),
 								v.ident(),
-								if v.output() { " :: output_var" } else { "" }
+								if v.in_solution() {
+									" :: output_var"
+								} else {
+									""
+								}
 							)
 							.unwrap();
 							v.defining_constraints().clone()
@@ -438,7 +452,11 @@ impl NanoZinc {
 									.map(|d| format!("{}", d.as_float_set()))
 									.unwrap_or_else(|| "float".to_owned()),
 								v.ident(),
-								if v.output() { " :: output_var" } else { "" }
+								if v.in_solution() {
+									" :: output_var"
+								} else {
+									""
+								}
 							)
 							.unwrap();
 							v.defining_constraints().clone()
@@ -451,7 +469,11 @@ impl NanoZinc {
 									.map(|d| format!("{}", d.as_int_set()))
 									.unwrap_or_else(|| "int".to_owned()),
 								v.ident(),
-								if v.output() { " :: output_var" } else { "" }
+								if v.in_solution() {
+									" :: output_var"
+								} else {
+									""
+								}
 							)
 							.unwrap();
 							v.defining_constraints().clone()

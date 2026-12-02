@@ -188,7 +188,7 @@ struct FunctionLowerer<'a, 'db> {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Destination {
-	Slot { slot: SlotId, output: bool },
+	Slot { slot: SlotId, in_solution: bool },
 	Constraint,
 	Return,
 }
@@ -207,7 +207,8 @@ impl<'a, 'db> FunctionLowerer<'a, 'db> {
 					self.lower_expression(
 						Destination::Slot {
 							slot: self.parent.global_slots[global_assignment.global],
-							output: self.parent.mir.global_vars[global_assignment.global].output,
+							in_solution: self.parent.mir.global_vars[global_assignment.global]
+								.in_solution,
 						},
 						&global_assignment.definition,
 					);
@@ -223,14 +224,14 @@ impl<'a, 'db> FunctionLowerer<'a, 'db> {
 					let _ = self.add_instruction(Instruction::ReturnRoot, l.origin);
 				}
 				Destination::Constraint => {}
-				Destination::Slot { slot, output } => {
+				Destination::Slot { slot, in_solution } => {
 					let _ = self.add_instruction(
 						Instruction::Assign {
 							slot,
 							expression: Expression::Value(Value::Literal(Literal::Boolean(
 								shackle_hir::BooleanLiteral(true),
 							))),
-							output,
+							in_solution,
 						},
 						l.origin,
 					);
@@ -243,7 +244,7 @@ impl<'a, 'db> FunctionLowerer<'a, 'db> {
 		self.lower_expression(
 			Destination::Slot {
 				slot: self.slots[d],
-				output: false,
+				in_solution: false,
 			},
 			&self.function.data[d].definition,
 		);
@@ -461,10 +462,10 @@ impl<'a, 'db> FunctionLowerer<'a, 'db> {
 
 		let _ = self.add_instruction(
 			match destination {
-				Destination::Slot { slot, output } => Instruction::Assign {
+				Destination::Slot { slot, in_solution } => Instruction::Assign {
 					slot,
 					expression,
-					output,
+					in_solution,
 				},
 				Destination::Constraint => Instruction::Constraint { expression },
 				Destination::Return => Instruction::Return { expression },
@@ -620,6 +621,7 @@ mod tests {
                         ),
                     ),
                 ),
+                in_solution: false,
             },
             <Instruction::2>: Assign {
                 slot: Relative(
@@ -644,6 +646,7 @@ mod tests {
                         forward_annotations: false,
                     },
                 ),
+                in_solution: false,
             },
             <Instruction::3>: ReturnRoot,
         },
@@ -677,6 +680,7 @@ mod tests {
                         ),
                     ),
                 ),
+                in_solution: false,
             },
             <Instruction::2>: Assign {
                 slot: Relative(
@@ -691,6 +695,7 @@ mod tests {
                         forward_annotations: false,
                     },
                 ),
+                in_solution: false,
             },
             <Instruction::3>: JumpIfFalse {
                 condition: Literal(
@@ -717,6 +722,7 @@ mod tests {
                         ),
                     ),
                 ),
+                in_solution: false,
             },
             <Instruction::5>: Jump {
                 target: <Instruction::7>,
@@ -734,6 +740,7 @@ mod tests {
                         ),
                     ),
                 ),
+                in_solution: false,
             },
             <Instruction::7>: ReturnRoot,
         },

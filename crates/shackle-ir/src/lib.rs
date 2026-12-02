@@ -43,7 +43,7 @@ pub struct Program {
 	pub global_slot_count: usize,
 	/// External inputs in deterministic order.
 	pub inputs: Vec<Input>,
-	/// Solution output
+	/// Named MiniZinc outputs available for inspection.
 	pub outputs: Vec<Output>,
 	/// The functions
 	pub functions: Arena<Function>,
@@ -66,10 +66,10 @@ pub struct Input {
 	pub slot: SlotId,
 }
 
-/// A named output and its global slot.
+/// A named MiniZinc output and its global slot.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Output {
-	/// Output variable name.
+	/// MiniZinc output name.
 	pub name: String,
 	/// Absolute global slot used by the output.
 	pub slot: SlotId,
@@ -112,8 +112,8 @@ pub enum Instruction {
 		slot: SlotId,
 		/// Expression to assign
 		expression: Expression,
-		/// Mark the slot as an output variable
-		output: bool,
+		/// Mark variables in the assigned value as required in the solver's solution
+		in_solution: bool,
 	},
 	/// Post a constraint
 	Constraint {

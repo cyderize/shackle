@@ -234,6 +234,25 @@ impl Value {
 	const FLOAT_TAG: u64 = 0b1;
 	const INT_SIGN_BIT: u64 = 0b100;
 	const INT_TAG: u64 = 0b10;
+	/// Mark the variables contained in this value as required in solver solutions.
+	///
+	/// This visits collection members, not defining constraints: auxiliary
+	/// variables used only to compute a solution variable need not be returned.
+	pub fn mark_in_solution(&self) {
+		let mut todo = vec![self.clone()];
+		while let Some(value) = todo.pop() {
+			match value.deref() {
+				DataView::BoolVar(mut v) => v.set_in_solution(true),
+				DataView::IntVar(mut v) => v.set_in_solution(true),
+				DataView::FloatVar(mut v) => v.set_in_solution(true),
+				DataView::IntSetVar(mut v) => v.set_in_solution(true),
+				DataView::Seq(seq) => todo.extend(seq.iter().cloned()),
+				DataView::Set(set) => todo.extend(set.values().cloned()),
+				_ => {}
+			}
+		}
+	}
+
 	/// Max integer value
 	pub const MAX_INT: i64 = <u61 as Integer>::MAX.value() as i64;
 	/// Min integer value
@@ -995,6 +1014,34 @@ mod tests {
 		let mut hasher = DefaultHasher::new();
 		value.hash(&mut hasher);
 		hasher.finish()
+	}
+
+	#[test]
+	fn marking_solution_members_does_not_mark_their_defining_auxiliaries() {
+		let mut nano = crate::nanozinc::NanoZinc::default();
+		nano.push_pending();
+		let b = nano.add_var_bool(true);
+		let i = nano.add_var_int(INT_SET_INF.clone(), true);
+		let f = nano.add_var_float(FLOAT_SET_INF.clone(), true);
+		let s = nano.add_var_set_of_int(INT_SET_INF.clone(), true);
+		let auxiliary = nano.add_var_bool(true);
+		nano.add_constraint(
+			shackle_ir::FunctionId::new(1),
+			[b.clone(), auxiliary.clone()],
+			[],
+			false,
+		);
+		nano.pop_pending();
+		let members = Value::from_iter([
+			b.clone(),
+			Value::from_iter([i.clone(), f.clone(), s.clone(), b.clone()]),
+		]);
+		members.mark_in_solution();
+		assert!(b.as_bool_var().in_solution());
+		assert!(i.as_int_var().in_solution());
+		assert!(f.as_float_var().in_solution());
+		assert!(s.as_int_set_var().in_solution());
+		assert!(!auxiliary.as_bool_var().in_solution());
 	}
 
 	#[test]

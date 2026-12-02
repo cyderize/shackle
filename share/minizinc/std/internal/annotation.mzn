@@ -29,35 +29,20 @@ function ann: output_array(array [$U] of set of int: a) = output_array(array1d(a
 function ann: defines_var(any $T: c) = empty_annotation;
 function ann: defines_var(array [$U] of any $T: arr) = empty_annotation;
 
-annotation bool_search_internal(array [int] of var bool: x, ann: select, ann: choice, ann: explore);
-annotation int_search_internal(array [int] of var int: x, ann: select, ann: choice, ann: explore);
-annotation float_search_internal(
-	array [int] of var float: x,
-	ann: select,
-	ann: choice,
-	ann: explore,
-);
-annotation set_search_internal(
-	array [int] of var set of int: x,
-	ann: select,
-	ann: choice,
-	ann: explore,
-);
-
 function ann: int_search(array [$X] of var $$E: x, ann: select, ann: choice, ann: explore) =
-	int_search_internal(array1d(enum2int(x)), select, choice, explore);
+	int_search(array1d(enum2int(x)), select, choice, explore);
 function ann: bool_search(array [$X] of var bool: x, ann: select, ann: choice, ann: explore) =
-	bool_search_internal(array1d(x), select, choice, explore);
+	bool_search(array1d(x), select, choice, explore);
 function ann: float_search(
 	array [$X] of var float: x,
 	float: prec,
 	ann: select,
 	ann: choice,
 	ann: explore,
-) = float_search_internal(array1d(x), select, choice, explore);
+) = float_search(array1d(x), prec, select, choice, explore);
 
 function ann: set_search(array [$X] of var set of $$E: x, ann: select, ann: choice, ann: explore) =
-	set_search_internal(array1d(enum2int(x)), select, choice, explore);
+	set_search(array1d(enum2int(x)), select, choice, explore);
 
 annotation warm_start_bool(array [int] of var bool: x, array [int] of bool: v);
 annotation warm_start_int(array [int] of var int: x, array [int] of int: v);

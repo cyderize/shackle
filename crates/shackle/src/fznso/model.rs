@@ -58,8 +58,8 @@ impl Adapter {
 			Solve::Minimize { objective, .. } => Some(("int_minimize", objective)),
 			Solve::Maximize { objective, .. } => Some(("int_maximize", objective)),
 		};
-		if !nanozinc.solve().annotations().is_empty() {
-			return Err(error("FZnSO solve annotations are not yet supported"));
+		for annotation in nanozinc.solve().annotations() {
+			adapter.discover(annotation, &mut groups, &mut constraints)?;
 		}
 		if let Some((_, value)) = objective {
 			adapter.discover(value, &mut groups, &mut constraints)?;
@@ -67,11 +67,114 @@ impl Adapter {
 		for constraint in constraints {
 			adapter.post_constraint(&constraint, ir, caps)?;
 		}
-		if let Some((name, value)) = objective {
-			let objective = adapter.value(value, VI)?;
-			adapter.model.set_objective(Some(name), objective, vec![]);
+		let mut annotations = Vec::new();
+		for annotation in nanozinc.solve().annotations() {
+			adapter.append_solve_annotation(annotation, ir, &mut annotations)?;
 		}
+		let (ident, argument) = match objective {
+			Some((name, value)) => (Some(name), adapter.value(value, VI)?),
+			None => (None, OwnedValue::None),
+		};
+		adapter.model.set_objective(ident, argument, annotations);
 		Ok(adapter)
+	}
+
+	/// FZnSO has a flat objective annotation list. Sequential compositions are
+	/// equivalent to appending their members in order, including warm starts.
+	fn append_solve_annotation(
+		&mut self,
+		value: &Value,
+		ir: &shackle_ir::Program,
+		result: &mut Vec<OwnedAnnotation>,
+	) -> Result<()> {
+		let DataView::Annotation(call) = value.deref() else {
+			return Err(error("expected a solve annotation"));
+		};
+		let declaration = &ir.annotations[call.annotation];
+		let name = &ir.strings[declaration.name];
+		if call.arguments.len() != declaration.boolean_parameters.len() {
+			return Err(error(format!(
+				"invalid argument count for annotation `{name}`"
+			)));
+		}
+		match name.as_str() {
+			"empty_annotation" if call.arguments.is_empty() => {}
+			"seq_search" | "warm_start_array" => {
+				let [members] = call.arguments else {
+					return Err(error(format!("`{name}` requires one array of annotations")));
+				};
+				let DataView::Seq(members) = members.deref() else {
+					return Err(error(format!("`{name}` requires one array of annotations")));
+				};
+				for member in members.iter() {
+					self.append_solve_annotation(member, ir, result)?;
+				}
+			}
+			_ => {
+				let arguments = call
+					.arguments
+					.iter()
+					.zip(&declaration.boolean_parameters)
+					.map(|(value, boolean)| self.annotation_value(value, *boolean, ir))
+					.collect::<Result<Vec<_>>>()?;
+				result.push(OwnedAnnotation::new(name.clone(), arguments));
+			}
+		}
+		Ok(())
+	}
+
+	/// Boolean constants share the integer representation in the runtime. Use
+	/// declaration metadata for every argument, including unknown annotations.
+	fn annotation_value(
+		&mut self,
+		value: &Value,
+		boolean: bool,
+		ir: &shackle_ir::Program,
+	) -> Result<OwnedValue> {
+		match value.deref() {
+			DataView::BoolVar(_) | DataView::IntVar(_) => {}
+			DataView::Int(IntVal::Int(n)) => {
+				return match (boolean, n) {
+					(true, 0 | 1) => Ok(OwnedValue::Bool(n == 1)),
+					(false, _) => Ok(OwnedValue::Int(n)),
+					_ => Err(error("invalid Boolean annotation argument")),
+				};
+			}
+			DataView::Float(n) if !boolean && n.is_finite() => {
+				return Ok(OwnedValue::Float(n.into()));
+			}
+			DataView::Str(s) if !boolean => return Ok(OwnedValue::String(s.to_owned())),
+			DataView::Seq(values) => {
+				return values
+					.iter()
+					.map(|v| self.annotation_value(v, boolean, ir))
+					.collect::<Result<Vec<_>>>()
+					.map(OwnedValue::List);
+			}
+			DataView::IntSet(_) if !boolean => return int_set(value),
+			DataView::FloatSet(values) if !boolean => {
+				return Ok(OwnedValue::FloatSet(
+					values
+						.intervals()
+						.map(|r| f64::from(*r.start())..=f64::from(*r.end()))
+						.collect(),
+				));
+			}
+			DataView::Annotation(call) if !boolean => {
+				let declaration = &ir.annotations[call.annotation];
+				let name = &ir.strings[declaration.name];
+				if !call.arguments.is_empty() || !declaration.boolean_parameters.is_empty() {
+					return Err(error(format!(
+						"FZnSO cannot represent nested annotation `{name}` with arguments; only top-level seq_search and warm_start_array compositions can be expanded"
+					)));
+				}
+				return Ok(OwnedValue::String(name.clone()));
+			}
+			_ => return Err(error("unsupported value in FZnSO annotation")),
+		}
+		// Release the variable view above before value() locks the variable.
+		// bool2int is a runtime no-op; an integer argument may need a proxy.
+		self.value(value, if boolean { VB } else { VI })
 	}
 
 	fn discover_constraint(
@@ -463,6 +566,189 @@ mod tests {
 			arguments,
 			annotations: vec![],
 			is_delayed: false,
+		}
+	}
+
+	fn annotation(
+		ir: &mut shackle_ir::Program,
+		name: &str,
+		booleans: Vec<bool>,
+		arguments: Vec<Value>,
+	) -> Value {
+		let name = ir.strings.insert(name.to_owned());
+		let annotation = ir.annotations.insert(shackle_ir::Annotation {
+			name,
+			boolean_parameters: booleans,
+		});
+		Value::new_annotation(annotation, arguments)
+	}
+
+	fn annotations(model: &LayeredModel) -> Vec<OwnedAnnotation> {
+		model
+			.objective()
+			.annotations()
+			.map(|ann| {
+				OwnedAnnotation::new(
+					ann.ident(),
+					(0..ann.argument_len())
+						.map(|i| OwnedValue::from(ann.argument(i)))
+						.collect(),
+				)
+			})
+			.collect()
+	}
+
+	#[test]
+	fn unknown_solve_annotations_use_boolean_metadata_and_preserve_native_values() {
+		let mut ir = ir("unused");
+		let mut nano = NanoZinc::default();
+		let b = nano.add_var_bool(false);
+		let x = nano.add_var_int(shackle_runtime::value::INT_SET_INF.clone(), false);
+		let atom = annotation(&mut ir, "input_order", vec![], vec![]);
+		let call = annotation(
+			&mut ir,
+			"backend_custom",
+			vec![
+				true, true, false, false, false, false, false, true, false, false, false,
+			],
+			vec![
+				true.into(),
+				Value::from_iter([Value::from(false), Value::from(true)]),
+				1.into(),
+				Value::from_iter([Value::from(0), Value::from(1)]),
+				0.125.into(),
+				"text".into(),
+				atom,
+				b.clone(),
+				x.clone(),
+				b,
+				[IntVal::Int(-2)..=IntVal::Int(3)].into_iter().collect(),
+			],
+		);
+		nano.set_solve(Solve::Satisfy {
+			annotations: vec![call],
+		});
+		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
+		assert!(adapter.model.objective().is_satisfy());
+		assert!(
+			adapter.solution_variables.is_empty(),
+			"search-only decisions are not solution variables"
+		);
+		assert_eq!(
+			adapter.model.decision_len(),
+			3,
+			"two decisions and one cached bool2int proxy"
+		);
+		assert_eq!(
+			annotations(&adapter.model),
+			[OwnedAnnotation::new(
+				"backend_custom",
+				vec![
+					OwnedValue::Bool(true),
+					OwnedValue::List(vec![OwnedValue::Bool(false), OwnedValue::Bool(true)]),
+					OwnedValue::Int(1),
+					OwnedValue::List(vec![OwnedValue::Int(0), OwnedValue::Int(1)]),
+					OwnedValue::Float(0.125),
+					OwnedValue::String("text".into()),
+					OwnedValue::String("input_order".into()),
+					OwnedValue::Decision(0.into()),
+					OwnedValue::Decision(1.into()),
+					OwnedValue::Decision(2.into()),
+					OwnedValue::IntSet((-2..=3).into()),
+				]
+			)]
+		);
+		assert_eq!(
+			adapter.model.constraints().next().unwrap().ident(),
+			"bool_to_int"
+		);
+		adapter.validate(&capabilities()).unwrap();
+	}
+
+	#[test]
+	fn sequential_search_and_warm_start_compositions_keep_their_order() {
+		let mut ir = ir("unused");
+		let first = annotation(&mut ir, "first", vec![], vec![]);
+		let second = annotation(&mut ir, "second", vec![], vec![]);
+		let third = annotation(&mut ir, "third", vec![], vec![]);
+		let empty = annotation(&mut ir, "empty_annotation", vec![], vec![]);
+		let warm = annotation(
+			&mut ir,
+			"warm_start_array",
+			vec![false],
+			vec![Value::from_iter([first, empty])],
+		);
+		let nested = annotation(
+			&mut ir,
+			"seq_search",
+			vec![false],
+			vec![Value::from_iter([second])],
+		);
+		let root = annotation(
+			&mut ir,
+			"seq_search",
+			vec![false],
+			vec![Value::from_iter([warm, nested])],
+		);
+		let mut nano = NanoZinc::default();
+		nano.set_solve(Solve::Satisfy {
+			annotations: vec![root, third],
+		});
+		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
+		assert_eq!(
+			annotations(&adapter.model),
+			["first", "second", "third"].map(|n| OwnedAnnotation::new(n, vec![]))
+		);
+	}
+
+	#[test]
+	fn objective_annotations_retain_search_only_defining_constraints() {
+		let mut ir = ir("int_abs");
+		let mut nano = NanoZinc::default();
+		nano.push_pending();
+		let hidden = nano.add_var_int(shackle_runtime::value::INT_SET_INF.clone(), true);
+		nano.add_constraint(ir.main_entry_point, [hidden.clone(), 1.into()], [], false);
+		nano.pop_pending();
+		let search = annotation(&mut ir, "backend_search", vec![false], vec![hidden]);
+		let objective = nano.add_var_int(shackle_runtime::value::INT_SET_INF.clone(), false);
+		nano.set_solve(Solve::Minimize {
+			objective,
+			annotations: vec![search],
+		});
+		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
+		assert_eq!(adapter.model.objective_ident(), "int_minimize");
+		assert_eq!(adapter.model.constraint_len(), 1);
+		assert_eq!(adapter.solution_variables.len(), 1);
+		assert_eq!(annotations(&adapter.model).len(), 1);
+		assert!(!adapter.model.decisions().next().unwrap().in_solution());
+	}
+
+	#[test]
+	fn unsupported_nested_annotations_and_malformed_arguments_report_errors() {
+		for case in 0..4 {
+			let mut ir = ir("unused");
+			let inner = annotation(&mut ir, "nested_call", vec![true], vec![true.into()]);
+			let call = match case {
+				0 => annotation(&mut ir, "wrapper", vec![false], vec![inner]),
+				1 => annotation(&mut ir, "bad_boolean", vec![true], vec![2.into()]),
+				2 => annotation(&mut ir, "bad_arity", vec![], vec![1.into()]),
+				_ => annotation(&mut ir, "seq_search", vec![false], vec![1.into()]),
+			};
+			let mut nano = NanoZinc::default();
+			nano.set_solve(Solve::Satisfy {
+				annotations: vec![call],
+			});
+			let err = Adapter::new(&nano, &ir, &capabilities())
+				.err()
+				.unwrap()
+				.to_string();
+			let expected = [
+				"nested annotation `nested_call`",
+				"Boolean annotation",
+				"argument count",
+				"array of annotations",
+			][case];
+			assert!(err.contains(expected), "{err}");
 		}
 	}
 

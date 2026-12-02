@@ -115,6 +115,9 @@ struct Solve {
 	/// Enumerate solutions (including optimal ties with FZnSO)
 	#[arg(short = 'a', long)]
 	all_solutions: bool,
+	/// Allow solver-directed search instead of following model search annotations
+	#[arg(short = 'f', long)]
+	free_search: bool,
 	#[arg(long)]
 	time_limit: Option<Duration>,
 	#[command(flatten)]
@@ -159,6 +162,7 @@ impl Solve {
 		program = program
 			.with_statistics(self.statistics)
 			.with_all_solutions(self.all_solutions)
+			.with_free_search(self.free_search)
 			.with_minizinc_args(self.minizinc_args.clone());
 
 		// Run resulting program and show results
@@ -355,6 +359,20 @@ mod tests {
 		assert!(solve.all_solutions);
 		assert!(solve.statistics);
 		assert!(solve.minizinc_args.is_empty());
+	}
+
+	#[test]
+	fn solve_accepts_free_search_and_defaults_to_model_search() {
+		for (args, expected) in [
+			(vec!["shackle", "solve", "model.mzn"], false),
+			(vec!["shackle", "solve", "-f", "model.mzn"], true),
+		] {
+			let cli = Cli::try_parse_from(args).unwrap();
+			let SubCommand::Solve(solve) = cli.subcmd else {
+				panic!("expected solve")
+			};
+			assert_eq!(solve.free_search, expected);
+		}
 	}
 
 	#[test]

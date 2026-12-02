@@ -53,6 +53,33 @@ fn optional_files(directory: &str) -> Vec<PathBuf> {
 }
 
 #[test]
+fn search_wrappers_emit_standard_annotations_and_preserve_float_precision() {
+	let source = r#"
+		array[0..1, 2..3] of var 1..3: xs;
+		array[0..1, 2..3] of var bool: bs;
+		array[0..1, 2..3] of var 0.0..1.0: fs;
+		solve :: seq_search([
+			int_search(xs, input_order, indomain_min, complete),
+			bool_search(bs, input_order, indomain_max, complete),
+			float_search(fs, 0.125, input_order, indomain_split, complete)
+		]) satisfy;
+	"#;
+	let db = database(source.to_owned());
+	let ir = shackle_ir::Program::lower_from_mir(&db);
+	let mut interpreter = interpreter(&ir);
+	interpreter.run().unwrap();
+	let text = interpreter.nanozinc_mut().print(&ir);
+	assert!(text.contains("int_search(["), "{text}");
+	assert!(text.contains("bool_search(["), "{text}");
+	assert!(text.contains("float_search(["), "{text}");
+	assert!(
+		text.contains("], 0.125, input_order, indomain_split, complete)"),
+		"{text}"
+	);
+	assert!(!text.contains("search_internal"), "{text}");
+}
+
+#[test]
 fn all_optional_registry_declarations_and_stdlib_rewrites_typecheck() {
 	let constraints = optional_files("fznso_constraints");
 	assert_eq!(constraints.len(), 52); // 34 entries and 18 non-functional reifications.

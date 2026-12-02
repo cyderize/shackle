@@ -141,6 +141,9 @@ impl Program {
 		if self.all_solutions {
 			cmd.arg("--all-solutions");
 		}
+		if self.free_search {
+			cmd.arg("--free-search");
+		}
 		cmd.args(&self.minizinc_args);
 
 		let mut child = cmd.spawn().unwrap(); // TODO: fix unwrap

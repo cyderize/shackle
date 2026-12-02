@@ -21,8 +21,14 @@ fn program(source: &str) -> shackle::Program {
 }
 
 fn solutions(source: &str) -> (Status, Vec<std::collections::BTreeMap<String, Value>>) {
+	program_solutions(program(source))
+}
+
+fn program_solutions(
+	mut program: shackle::Program,
+) -> (Status, Vec<std::collections::BTreeMap<String, Value>>) {
 	let solutions = RefCell::new(Vec::new());
-	let status = program(source)
+	let status = program
 		.run(|message| {
 			if let Message::Solution {
 				assignments,
@@ -41,6 +47,120 @@ fn solutions(source: &str) -> (Status, Vec<std::collections::BTreeMap<String, Va
 		})
 		.unwrap();
 	(status, solutions.into_inner())
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn integer_search_respects_variable_and_value_order() {
+	for (choice, expected) in [("indomain_min", [3, 2, 1]), ("indomain_max", [1, 2, 3])] {
+		let source = format!(
+			"array[0..1] of var 1..3: xs; constraint xs[0] + xs[1] = 4; solve :: int_search([xs[1], xs[0]], input_order, {choice}, complete) satisfy;"
+		);
+		let (status, results) = program_solutions(program(&source).with_all_solutions(true));
+		assert_eq!(status, Status::AllSolutions);
+		let actual: Vec<_> = results
+			.iter()
+			.map(|result| {
+				let Value::Array(xs) = &result["xs"] else {
+					panic!("expected array")
+				};
+				xs.iter().next().unwrap().1.clone()
+			})
+			.collect();
+		assert_eq!(actual, expected.map(Value::Integer));
+	}
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn nested_sequential_search_preserves_mixed_brancher_order() {
+	let (status, results) = program_solutions(
+		program(
+			r#"
+		var bool: b;
+		var 1..2: x;
+		solve :: seq_search([
+			bool_search([b], input_order, indomain_max, complete),
+			seq_search([int_search([x], input_order, indomain_min, complete)])
+		]) satisfy;
+	"#,
+		)
+		.with_all_solutions(true),
+	);
+	assert_eq!(status, Status::AllSolutions);
+	let actual: Vec<_> = results
+		.iter()
+		.map(|r| (r["b"].clone(), r["x"].clone()))
+		.collect();
+	assert_eq!(
+		actual,
+		[(true, 1), (true, 2), (false, 1), (false, 2)]
+			.map(|(b, x)| (Value::Boolean(b), Value::Integer(x)))
+	);
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn typed_boolean_and_integer_warm_starts_are_posted_as_advice() {
+	let (_, results) = solutions(
+		r#"
+		var bool: b;
+		var 1..3: x;
+		solve :: seq_search([
+			warm_start_array([warm_start([b], [true]), warm_start([x], [2])]),
+			bool_search([b], input_order, indomain_min, complete),
+			int_search([x], input_order, indomain_min, complete)
+		]) satisfy;
+	"#,
+	);
+	assert_eq!(results.len(), 1);
+	assert!(matches!(results[0]["b"], Value::Boolean(_)));
+	assert!(matches!(results[0]["x"], Value::Integer(1..=3)));
+	// Annotations are advice and have no capability descriptors. Opt into
+	// preference assertions for a backend that implements these annotations.
+	if std::env::var_os("SHACKLE_FZNSO_EXPECT_WARM_START").is_some() {
+		assert_eq!(results[0]["b"], Value::Boolean(true));
+		assert_eq!(results[0]["x"], Value::Integer(2));
+	}
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn optimisation_accepts_unknown_annotations_and_search_only_decisions() {
+	let (status, results) = solutions(
+		r#"
+		annotation shackle_backend_hint(bool: enabled, array[int] of bool: mask, int: n);
+		var bool: hidden :: no_output;
+		var 1..3: x;
+		solve :: shackle_backend_hint(true, [false, true], 1) :: seq_search([
+			bool_search([hidden], input_order, indomain_max, complete),
+			int_search([x], input_order, indomain_min, complete)
+		]) maximize x;
+	"#,
+	);
+	assert_eq!(status, Status::Optimal);
+	assert_eq!(results.last().unwrap()["x"], Value::Integer(3));
+	assert!(
+		results
+			.iter()
+			.all(|r| r.len() == 1 && !r.contains_key("hidden"))
+	);
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn free_search_keeps_annotations_as_advice_and_can_enumerate() {
+	let (status, results) = program_solutions(
+		program(
+			"var 1..3: x; solve :: int_search([x], input_order, indomain_max, complete) satisfy;",
+		)
+		.with_free_search(true)
+		.with_all_solutions(true),
+	);
+	assert_eq!(status, Status::AllSolutions);
+	let mut xs: Vec<_> = results.iter().map(|r| r["x"].to_string()).collect();
+	xs.sort();
+	assert_eq!(xs, ["1", "2", "3"]);
 }
 
 #[test]

@@ -138,6 +138,9 @@ impl Program {
 		if self.enable_stats {
 			cmd.arg("--statistics");
 		}
+		if self.all_solutions {
+			cmd.arg("--all-solutions");
+		}
 		cmd.args(&self.minizinc_args);
 
 		let mut child = cmd.spawn().unwrap(); // TODO: fix unwrap

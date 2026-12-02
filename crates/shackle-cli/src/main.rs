@@ -112,6 +112,9 @@ struct Solve {
 	fznso_library: Option<PathBuf>,
 	#[arg(long)]
 	statistics: bool,
+	/// Enumerate solutions (including optimal ties with FZnSO)
+	#[arg(short = 'a', long)]
+	all_solutions: bool,
 	#[arg(long)]
 	time_limit: Option<Duration>,
 	#[command(flatten)]
@@ -155,6 +158,7 @@ impl Solve {
 		}
 		program = program
 			.with_statistics(self.statistics)
+			.with_all_solutions(self.all_solutions)
 			.with_minizinc_args(self.minizinc_args.clone());
 
 		// Run resulting program and show results
@@ -339,6 +343,18 @@ mod tests {
 	fn boolean_flags_convert_to_bool() {
 		assert!(bool::from(BooleanFlag::On));
 		assert!(!bool::from(BooleanFlag::Off));
+	}
+
+	#[test]
+	fn solve_accepts_native_reporting_flags() {
+		let cli =
+			Cli::try_parse_from(["shackle", "solve", "-a", "--statistics", "model.mzn"]).unwrap();
+		let SubCommand::Solve(solve) = cli.subcmd else {
+			panic!("expected solve")
+		};
+		assert!(solve.all_solutions);
+		assert!(solve.statistics);
+		assert!(solve.minizinc_args.is_empty());
 	}
 
 	#[test]

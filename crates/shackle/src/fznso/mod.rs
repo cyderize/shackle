@@ -3,6 +3,7 @@ mod dispatch;
 mod model;
 mod output;
 mod prepare;
+mod statistics;
 
 use std::sync::{
 	Arc,
@@ -37,6 +38,7 @@ struct Capabilities {
 	constraints: Vec<(String, Vec<::fznso::Type>)>,
 	objectives: Vec<(String, ::fznso::Type)>,
 	options: Vec<String>,
+	statistics: Vec<statistics::Statistic>,
 }
 
 impl Capabilities {
@@ -82,6 +84,20 @@ impl Capabilities {
 						.to_owned(),
 				);
 			}
+			let list = library.statistic_list();
+			for i in 0..list.len {
+				let stat = &*list.stats.add(i);
+				caps.statistics.push(statistics::Statistic {
+					name: stat
+						.ident
+						.as_str()
+						.ok_or_else(|| error("invalid UTF-8 in FZnSO statistic identifier"))?
+						.to_owned(),
+					ty: stat.ty,
+					solution: stat.solution,
+					solver: stat.solver,
+				});
+			}
 		}
 		Ok(caps)
 	}
@@ -90,6 +106,7 @@ impl Capabilities {
 enum Event {
 	Solution(Vec<OwnedValue>),
 	Message(String, OwnedValue),
+	Statistics(std::result::Result<statistics::Statistics, String>),
 	Done(::fznso::Status),
 }
 
@@ -112,9 +129,6 @@ impl Program {
 			return Err(error(
 				"MiniZinc command arguments are not supported by the FZnSO backend",
 			));
-		}
-		if self.enable_stats {
-			return Err(error("FZnSO statistics are not yet supported"));
 		}
 		let caps = Capabilities::read(library)?;
 		let ir = shackle_ir::Program::lower_from_mir(&self.db);
@@ -156,6 +170,9 @@ impl Program {
 		};
 		let optimising = !adapter.model.objective_ident().is_empty();
 		let mut options = Vec::new();
+		if self.all_solutions {
+			options.push(("all_solutions", OwnedValue::Bool(true)));
+		}
 		if let Some(limit) = self.time_limit {
 			let millis = i64::try_from(limit.as_millis().max(1))
 				.map_err(|_| error("time limit is too large"))?;
@@ -182,6 +199,8 @@ impl Program {
 		let stop = Arc::new(AtomicBool::new(false));
 		let (sender, receiver) = mpsc::sync_channel(1);
 		let library = Arc::clone(library);
+		let enable_stats = self.enable_stats;
+		let statistics = caps.statistics;
 		std::thread::scope(|scope| -> Result<Status> {
 			// These locals also cancel and release backpressure if the user's
 			// callback unwinds, before the scope automatically joins its worker.
@@ -197,6 +216,18 @@ impl Program {
 					}
 				}
 				let mut solution = |solution: &::fznso::DynSolution<'_>| {
+					if enable_stats {
+						let stats = statistics::collect(
+							&statistics,
+							statistics::Source::Solution,
+							|name| solution.statistic(name),
+						);
+						let failed = stats.is_err();
+						if sender.send(Event::Statistics(stats)).is_err() || failed {
+							worker_stop.store(true, Ordering::Relaxed);
+							return;
+						}
+					}
 					let values = solution_indices
 						.iter()
 						.map(|&i| OwnedValue::from(solution.value(i)))
@@ -220,6 +251,13 @@ impl Program {
 					Some(&mut message),
 					Some(&should_stop),
 				);
+				if enable_stats && !matches!(status, ::fznso::Status::Error(_)) {
+					let stats =
+						statistics::collect(&statistics, statistics::Source::Solver, |name| {
+							solver.statistic(name)
+						});
+					let _ = sender.send(Event::Statistics(stats));
+				}
 				let _ = sender.send(Event::Done(status));
 			});
 			let result = (|| {
@@ -258,6 +296,17 @@ impl Program {
 								callback(&Message::Warning(message))?;
 							} else {
 								callback(&Message::Trace(&message))?;
+							}
+						}
+						Event::Statistics(stats) => {
+							let stats = stats.map_err(error)?;
+							if !stats.is_empty() {
+								callback(&Message::Statistic(
+									stats
+										.iter()
+										.map(|(name, value)| (name.as_str(), value.clone()))
+										.collect(),
+								))?;
 							}
 						}
 						Event::Done(status) => {

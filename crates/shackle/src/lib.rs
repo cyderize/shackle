@@ -182,6 +182,7 @@ impl Model {
 			legacy_enums,
 			output_types: output,
 			enable_stats: false,
+			all_solutions: false,
 			time_limit: None,
 			minizinc_args: Vec::new(),
 			target,
@@ -246,6 +247,7 @@ pub struct Program {
 	output_types: FxHashMap<Arc<str>, Type>,
 	// run() options
 	enable_stats: bool,
+	all_solutions: bool,
 	time_limit: Option<Duration>,
 	minizinc_args: Vec<OsString>,
 	target: CompileTarget,
@@ -552,6 +554,13 @@ impl Display for Message<'_> {
 }
 
 impl Program {
+	/// Request all-solutions mode: satisfying solutions or optimal ties with FZnSO.
+	/// Legacy MiniZinc targets forward `--all-solutions` with its native semantics.
+	pub fn with_all_solutions(mut self, all: bool) -> Self {
+		self.all_solutions = all;
+		self
+	}
+
 	/// Set whether messages containing statistical information regarding running the program should be sent
 	pub fn with_statistics(mut self, stats: bool) -> Self {
 		self.enable_stats = stats;

@@ -40,10 +40,74 @@ select the NanoZinc target. It accepts DZN or JSON data files:
 MZN_STDLIB_DIR=/path/to/share/minizinc cargo run -p shackle-cli -- compile --target nzn path/to/model.mzn path/to/data.dzn
 ```
 
-NanoZinc compilation is experimental. Some enum constructors, runtime operations,
-and data expressions are not yet supported. Solving a NanoZinc target is not yet
-implemented. MiniZinc and MicroZinc compilation are data independent and reject
-data files.
+The FZnSO Cargo dependency tracks `main` while the interface is being developed.
+Run `cargo update -p fznso` to refresh it, and use solver libraries built for the
+same interface. We will pin a revision once the interface is finalised.
+
+To solve through a native [FZnSO](https://fznso.minizinc.org/) library, enable the
+`fznso` feature and select a trusted solver library explicitly:
+
+```sh
+MZN_STDLIB_DIR=/path/to/share/minizinc cargo run -p shackle-cli --features fznso -- solve --target nzn --fznso-library '/path/to/lib/fznso/libgecode.so' path/to/model.mzn path/to/data.dzn
+```
+
+The library API provides `unsafe Solver::from_fznso_library(path)` for the same
+purpose. The library must implement the current FZnSO ABI; loading checks its ABI
+version. The model library rewrites FlatZinc builtins into registry predicates.
+After main evaluation, the bridge retains delayed calls matching the solver's
+native signatures and repeatedly expands unsupported calls through their library
+fallbacks. Native preservation in Boolean value contexts still needs compiler
+work. Select backend decompositions using `-G /path/to/backend/mznlib` or
+`Model::set_globals_directory`; selecting a `.so` alone does not select an overlay.
+
+This first implementation supports Boolean and integer decisions, satisfaction,
+and integer optimisation with improving solutions when supported by the solver.
+Integer constants and range endpoints use FZnSO's signed 64-bit representation.
+Unrestricted integer domains are passed as absent, leaving the default integer
+range to the solver. One-sided domains and holes are preserved in explicit range
+sets; the bridge performs no bound inference or backend-independent narrowing.
+Each solver's numeric limits still apply. Float/set decisions, output sections,
+and arbitrary MiniZinc command arguments are not yet supported. Solutions expose
+named MiniZinc outputs. Solver decisions needed for
+those outputs, deferred output evaluation, and the objective are marked
+`in_solution`; auxiliary decisions remain in the model without being requested
+in solutions. NanoZinc printing retains the FlatZinc `:: output_var` spelling.
+Some enum constructors, runtime operations, and data expressions also remain
+unsupported.
+
+Use `-a` / `--all-solutions` to enumerate satisfying solutions or all optimal
+solutions, and `--statistics` for per-solution and final solver statistics.
+The library equivalents are `Program::with_all_solutions(true)` and
+`Program::with_statistics(true)`. FZnSO statistic names are preserved; unavailable
+values are omitted. Improving optimisation solutions remain enabled when the
+backend supports them, independently of optimal-solution enumeration.
+
+Solve annotations are posted through FZnSO for satisfaction and optimisation.
+The bridge preserves declared Boolean argument types, unknown annotation names,
+and the order of nested `seq_search` / `warm_start_array` compositions. Atomic
+selection annotations become strings. Other nested annotation calls carrying
+arguments cannot be represented by the current FZnSO value interface and produce
+an unsupported diagnostic. Search-only variables remain outside `in_solution`.
+
+Runs carrying solve annotations request `fixed_search = true` by default. Use
+`-f` / `--free-search` or `Program::with_free_search(true)` to allow solver-directed
+search while retaining the annotations as advice. These settings require the
+backend's `fixed_search` option. Solver support for individual annotations varies:
+the local Huub honors Boolean/integer warm starts, while the local Gecode ignores
+them; both follow integer/Boolean search ordering.
+
+Native solver tests are opt-in so ordinary tests do not depend on an installed
+solver. Set the stdlib and trusted native library paths, optionally select an
+overlay with `SHACKLE_FZNSO_MZNLIB`, and run the ignored integration suite:
+
+```sh
+MZN_STDLIB_DIR=/path/to/share/minizinc \
+SHACKLE_FZNSO_LIBRARY='/path/to/lib/fznso/libgecode.so' \
+SHACKLE_FZNSO_MZNLIB=/path/to/backend/mznlib \
+  cargo test -p shackle --features fznso --test fznso -- --ignored
+```
+
+MiniZinc and MicroZinc compilation are data independent and reject data files.
 
 ## Acknowledgements
 

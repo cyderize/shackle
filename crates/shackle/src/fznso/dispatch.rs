@@ -6,6 +6,7 @@ use super::Capabilities;
 
 const I: Type = Type::new(TypeBase::FznsoTypeBaseInt);
 const B: Type = Type::new(TypeBase::FznsoTypeBaseBool);
+const F: Type = Type::new(TypeBase::FznsoTypeBaseFloat);
 const VI: Type = I.decision(true);
 const VB: Type = B.decision(true);
 
@@ -66,6 +67,8 @@ fn accepts(caps: &Capabilities, value: &Value, ty: Type) -> bool {
 	}
 	match value.deref() {
 		DataView::IntSet(_) => ty.set_of && ty.base == I.base,
+		DataView::FloatSet(_) => ty.set_of && ty.base == F.base,
+		DataView::Float(n) => !ty.set_of && ty.base == F.base && n.is_finite(),
 		DataView::Int(IntVal::Int(n)) if !ty.set_of => {
 			ty.base == I.base || (ty.base == B.base && (n == 0 || n == 1))
 		}
@@ -79,6 +82,7 @@ fn accepts(caps: &Capabilities, value: &Value, ty: Type) -> bool {
 						.any(|(name, types)| name == "bool_to_int" && types.as_slice() == [VB, VI]))
 		}
 		DataView::IntVar(_) => !ty.set_of && ty.decision && ty.base == I.base,
+		DataView::FloatVar(_) => !ty.set_of && ty.decision && ty.base == F.base,
 		_ => false,
 	}
 }

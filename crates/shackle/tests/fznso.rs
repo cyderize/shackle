@@ -4,11 +4,25 @@ use shackle::{CompileTarget, Message, Model, Solver, Status, Value};
 use shackle_syntax::InputLang;
 use std::{cell::RefCell, path::PathBuf};
 
+fn library_path() -> PathBuf {
+	std::env::var_os("SHACKLE_FZNSO_LIBRARY")
+		.expect("set SHACKLE_FZNSO_LIBRARY to a trusted FZnSO library path")
+		.into()
+}
+
 fn solver() -> Solver {
-	let path = std::env::var_os("SHACKLE_FZNSO_LIBRARY")
-		.expect("set SHACKLE_FZNSO_LIBRARY to a trusted FZnSO library path");
 	// SAFETY: the explicit integration-test environment selects our trusted solver.
-	unsafe { Solver::from_fznso_library(PathBuf::from(path)) }.unwrap()
+	unsafe { Solver::from_fznso_library(library_path()) }.unwrap()
+}
+
+fn supports_decision(ty: fznso::Type) -> bool {
+	// SAFETY: the explicit integration-test environment selects a trusted solver
+	// that provides the decision type array for the lifetime of the library.
+	unsafe {
+		let library = fznso::Library::new(library_path()).unwrap();
+		let types = library.decision_types();
+		(0..types.len).any(|i| *types.types.add(i) == ty)
+	}
 }
 
 fn program(source: &str) -> shackle::Program {
@@ -423,14 +437,84 @@ fn callback_error_cancels_and_preserves_error() {
 
 #[test]
 #[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
-fn unsupported_models_report_errors() {
-	let error = program("var float: x; solve satisfy;")
-		.run(|_| Ok(()))
-		.unwrap_err();
-	assert!(
-		error.to_string().contains("only Boolean and integer"),
-		"{error}"
+fn float_decisions_follow_solver_capabilities() {
+	let float = fznso::Type::new(fznso::TypeBase::FznsoTypeBaseFloat).decision(true);
+	if !supports_decision(float) {
+		let error = program("var 0.0..1.0: x; solve satisfy;")
+			.run(|_| Ok(()))
+			.unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("does not support decision type var float"),
+			"{error}"
+		);
+		return;
+	}
+
+	let (status, results) = solutions(
+		"array[1..2] of var 0.0..4.0: xs;
+		constraint xs[1] = 0.5;
+		constraint float_lin_le([-1.0, -2.0], xs, -3.0);
+		solve :: float_search(xs, 0.000001, input_order, indomain_split, complete) minimize xs[2];",
 	);
+	assert_eq!(status, Status::Optimal);
+	let Value::Array(xs) = &results.last().unwrap()["xs"] else {
+		panic!("expected a float array");
+	};
+	for ((_, value), expected) in xs.iter().zip([0.5, 1.25]) {
+		let Value::Float(actual) = value else {
+			panic!("expected a float");
+		};
+		assert!((actual - expected).abs() < 1e-6, "{actual} != {expected}");
+	}
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn disjoint_float_domains_are_enforced_by_the_solver() {
+	let float = fznso::Type::new(fznso::TypeBase::FznsoTypeBaseFloat).decision(true);
+	if !supports_decision(float) {
+		return;
+	}
+
+	for (target, feasible) in [(3.0, true), (2.0, false)] {
+		let source = format!(
+			"set of float: allowed_values = 0.0..1.0 union 3.0..4.0;
+			var allowed_values: x;
+			constraint float_lin_eq([1.0], [x], {target:.1});
+			solve satisfy;"
+		);
+		let (status, results) = solutions(&source);
+		if feasible {
+			assert_eq!(results[0]["x"], Value::Float(target));
+		} else {
+			assert_eq!(status, Status::Infeasible);
+			assert!(results.is_empty());
+		}
+	}
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn unrestricted_and_one_sided_float_domains_can_be_constrained() {
+	let float = fznso::Type::new(fznso::TypeBase::FznsoTypeBaseFloat).decision(true);
+	if !supports_decision(float) {
+		return;
+	}
+
+	let (_, results) = solutions(
+		"var float: x;
+		var -infinity..1.0: y;
+		var 0.0..infinity: z;
+		constraint float_lin_eq([1.0], [x], -1.5);
+		constraint float_lin_eq([1.0], [y], -0.5);
+		constraint float_lin_eq([1.0], [z], 2.5);
+		solve satisfy;",
+	);
+	assert_eq!(results[0]["x"], Value::Float(-1.5));
+	assert_eq!(results[0]["y"], Value::Float(-0.5));
+	assert_eq!(results[0]["z"], Value::Float(2.5));
 }
 
 #[test]

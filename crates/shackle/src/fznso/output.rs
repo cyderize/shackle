@@ -101,6 +101,15 @@ fn nonopt(value: &RuntimeValue, ty: &Type) -> Result<Value> {
 				.collect::<Result<_>>()?;
 			Value::Array(Array::new(indices, members))
 		}
+		(DataView::FloatSet(set), Type::Set(_, element))
+			if matches!(&**element, Type::Float(_)) =>
+		{
+			Value::Set(Set::Float(
+				set.intervals()
+					.map(|r| f64::from(*r.start())..=f64::from(*r.end()))
+					.collect(),
+			))
+		}
 		(DataView::IntSet(set), Type::Set(_, element)) => {
 			let ranges = set
 				.intervals()
@@ -139,6 +148,20 @@ fn nonopt(value: &RuntimeValue, ty: &Type) -> Result<Value> {
 mod tests {
 	use super::*;
 	use crate::OptType;
+
+	#[test]
+	fn reconstructs_float_range_sets() {
+		let ranges = [0.25..=0.5, 2.0..=3.0];
+		let parameter: RuntimeValue = ranges
+			.iter()
+			.map(|r| shackle_runtime::FloatVal::from(*r.start())..=(*r.end()).into())
+			.collect();
+		let ty = Type::Set(OptType::NonOpt, Box::new(Type::Float(OptType::NonOpt)));
+		assert_eq!(
+			convert(&parameter, &ty).unwrap(),
+			Value::Set(Set::Float(ranges.into()))
+		);
+	}
 
 	#[test]
 	fn reconstructs_nested_optional_records_and_indexed_arrays() {

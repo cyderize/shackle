@@ -83,6 +83,7 @@ fn accepts(caps: &Capabilities, value: &Value, ty: Type) -> bool {
 		}
 		DataView::IntVar(_) => !ty.set_of && ty.decision && ty.base == I.base,
 		DataView::FloatVar(_) => !ty.set_of && ty.decision && ty.base == F.base,
+		DataView::IntSetVar(_) => ty.set_of && ty.decision && ty.base == I.base,
 		_ => false,
 	}
 }

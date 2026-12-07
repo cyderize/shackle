@@ -335,6 +335,7 @@ fn clear_assignment(value: &RuntimeValue) {
 		shackle_runtime::DataView::BoolVar(mut v) => v.clear_solution_value(),
 		shackle_runtime::DataView::IntVar(mut v) => v.clear_solution_value(),
 		shackle_runtime::DataView::FloatVar(mut v) => v.clear_solution_value(),
+		shackle_runtime::DataView::IntSetVar(mut v) => v.clear_solution_value(),
 		_ => unreachable!("validated decision type"),
 	}
 }
@@ -346,6 +347,7 @@ fn install_assignment(value: &RuntimeValue, solution: RuntimeValue) {
 		}
 		shackle_runtime::DataView::IntVar(mut v) => v.set_solution_value(solution),
 		shackle_runtime::DataView::FloatVar(mut v) => v.set_solution_value(solution),
+		shackle_runtime::DataView::IntSetVar(mut v) => v.set_solution_value(solution),
 		_ => unreachable!("validated decision type"),
 	}
 }

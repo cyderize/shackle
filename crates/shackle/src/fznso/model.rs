@@ -17,6 +17,7 @@ const F: Type = Type::new(TypeBase::FznsoTypeBaseFloat);
 const VI: Type = I.decision(true);
 const VB: Type = B.decision(true);
 const VF: Type = F.decision(true);
+const VS: Type = VI.set(true);
 
 pub(super) struct Adapter {
 	pub model: LayeredModel,
@@ -151,6 +152,7 @@ impl Adapter {
 				}
 			}
 			DataView::FloatVar(_) if !boolean => VF,
+			DataView::IntSetVar(_) if !boolean => VS,
 			DataView::Int(IntVal::Int(n)) => {
 				return match (boolean, n) {
 					(true, 0 | 1) => Ok(OwnedValue::Bool(n == 1)),
@@ -226,21 +228,7 @@ impl Adapter {
 				if self.ids.contains_key(&v.ident()) {
 					return Ok(());
 				}
-				let domain = match v.domain() {
-					Some(domain) => {
-						let set = domain.as_int_set();
-						if set.is_contiguous()
-							&& set.lower_bound() == IntVal::InfNeg
-							&& set.upper_bound() == IntVal::InfPos
-						{
-							OwnedValue::None
-						} else {
-							int_set(&domain)?
-						}
-					}
-					None => OwnedValue::None,
-				};
-				Some((v.ident(), VI, domain, v.in_solution()))
+				Some((v.ident(), VI, int_domain(v.domain())?, v.in_solution()))
 			}
 			DataView::FloatVar(v) => {
 				if self.ids.contains_key(&v.ident()) {
@@ -266,10 +254,12 @@ impl Adapter {
 				});
 				Some((v.ident(), VF, domain, v.in_solution()))
 			}
-			DataView::IntSetVar(_) => {
-				return Err(error(
-					"FZnSO bridge does not yet support integer-set decisions",
-				));
+			DataView::IntSetVar(v) => {
+				if self.ids.contains_key(&v.ident()) {
+					return Ok(());
+				}
+				// The domain is the upper bound on set membership.
+				Some((v.ident(), VS, int_domain(v.domain())?, v.in_solution()))
 			}
 			DataView::Seq(seq) => {
 				for member in seq.iter() {
@@ -326,24 +316,19 @@ impl Adapter {
 				.collect::<Result<Vec<_>>>()
 				.map(OwnedValue::List);
 		}
-		if ty.set_of {
-			return match ty.base {
-				TypeBase::FznsoTypeBaseInt => int_set(value),
-				TypeBase::FznsoTypeBaseFloat => match value.deref() {
-					DataView::FloatSet(set) => Ok(float_set(set)),
-					_ => Err(error("expected a float range set")),
-				},
-				_ => Err(error("unsupported FZnSO set element type")),
-			};
-		}
 		let (index, actual) = match value.deref() {
 			DataView::BoolVar(v) => (self.ids[&v.ident()], VB),
 			DataView::IntVar(v) => (self.ids[&v.ident()], VI),
 			DataView::FloatVar(v) => (self.ids[&v.ident()], VF),
-			DataView::Float(n) if ty.base == F.base && n.is_finite() => {
+			DataView::IntSetVar(v) => (self.ids[&v.ident()], VS),
+			DataView::IntSet(_) if ty.set_of && ty.base == I.base => return int_set(value),
+			DataView::FloatSet(set) if ty.set_of && ty.base == F.base => {
+				return Ok(float_set(set));
+			}
+			DataView::Float(n) if !ty.set_of && ty.base == F.base && n.is_finite() => {
 				return Ok(OwnedValue::Float(n.into()));
 			}
-			DataView::Int(IntVal::Int(i)) => {
+			DataView::Int(IntVal::Int(i)) if !ty.set_of => {
 				return match ty.base {
 					TypeBase::FznsoTypeBaseBool if i == 0 || i == 1 => Ok(OwnedValue::Bool(i == 1)),
 					TypeBase::FznsoTypeBaseInt => Ok(OwnedValue::Int(i)),
@@ -357,10 +342,10 @@ impl Adapter {
 				"FZnSO constraint requires a parameter, received a decision",
 			));
 		}
-		if actual.base == ty.base {
+		if actual.base == ty.base && actual.set_of == ty.set_of {
 			return Ok(OwnedValue::Decision(index));
 		}
-		if actual == VB && ty.base == I.base {
+		if actual == VB && !ty.set_of && ty.base == I.base {
 			if let Some(proxy) = self.proxies.get(&index) {
 				return Ok(OwnedValue::Decision(*proxy));
 			}
@@ -519,6 +504,20 @@ fn accepts(model: &LayeredModel, value: &OwnedValue, ty: Type) -> bool {
 	}
 }
 
+fn int_domain(domain: Option<Value>) -> Result<OwnedValue> {
+	let Some(domain) = domain else {
+		return Ok(OwnedValue::None);
+	};
+	let set = domain.as_int_set();
+	if set.is_contiguous()
+		&& set.lower_bound() == IntVal::InfNeg
+		&& set.upper_bound() == IntVal::InfPos
+	{
+		return Ok(OwnedValue::None);
+	}
+	int_set(&domain)
+}
+
 fn int_set(value: &Value) -> Result<OwnedValue> {
 	let DataView::IntSet(set) = value.deref() else {
 		return Err(error("expected an integer range set"));
@@ -593,6 +592,24 @@ pub(super) fn decode_assignment(variable: &Value, value: &OwnedValue) -> Result<
 				)))
 			}
 		}
+		(DataView::IntSetVar(v), OwnedValue::IntSet(ranges)) => {
+			let set: Value = ranges
+				.into_iter()
+				.map(|r| {
+					let (&start, &end) = r.into_inner();
+					IntVal::Int(start)..=IntVal::Int(end)
+				})
+				.collect();
+			if v.domain()
+				.is_none_or(|domain| set.as_int_set().subset(&domain.as_int_set()))
+			{
+				Ok(set)
+			} else {
+				Err(error(
+					"FZnSO solution set has members outside its decision domain",
+				))
+			}
+		}
 		_ => Err(error(
 			"FZnSO solution has a missing, incorrectly typed, or out-of-domain decision value",
 		)),
@@ -605,6 +622,57 @@ mod tests {
 
 	const AI: Type = I.list(true);
 	const AVI: Type = VI.list(true);
+
+	#[test]
+	fn integer_set_domains_bound_membership() {
+		let ir = ir("unused");
+		let mut nano = NanoZinc::default();
+		let bounded = nano.add_var_set_of_int(
+			[
+				IntVal::Int(-3)..=IntVal::Int(1),
+				IntVal::Int(3)..=IntVal::Int(5),
+			]
+			.into_iter()
+			.collect(),
+			false,
+		);
+		let empty_domain =
+			nano.add_var_set_of_int(shackle_runtime::value::INT_SET_EMPTY.clone(), false);
+		let unrestricted =
+			nano.add_var_set_of_int(shackle_runtime::value::INT_SET_INF.clone(), false);
+		let caps = Capabilities {
+			decisions: vec![VS],
+			..Default::default()
+		};
+		let adapter = Adapter::new(&nano, &ir, &caps).unwrap();
+		adapter.validate(&caps).unwrap();
+		let domains: Vec<_> = adapter
+			.model
+			.decisions()
+			.map(|d| OwnedValue::from(d.domain()))
+			.collect();
+		let full_domain = OwnedValue::IntSet([-3..=1, 3..=5].into_iter().collect());
+		let empty = OwnedValue::IntSet(Default::default());
+		assert_eq!(domains, [full_domain, empty.clone(), OwnedValue::None]);
+
+		let members = OwnedValue::IntSet([0..=1, 3..=4].into_iter().collect());
+		let decoded = decode_assignment(&bounded, &members).unwrap();
+		assert_eq!(int_set(&decoded).unwrap(), members);
+		assert!(decode_assignment(&bounded, &empty).is_ok());
+		assert!(decode_assignment(&empty_domain, &empty).is_ok());
+		assert!(decode_assignment(&empty_domain, &members).is_err());
+		for value in [
+			OwnedValue::IntSet((1..=3).into()),
+			OwnedValue::IntSet((5..=6).into()),
+			OwnedValue::Int(3),
+			OwnedValue::None,
+		] {
+			assert!(decode_assignment(&bounded, &value).is_err());
+		}
+		let full_width = OwnedValue::IntSet((i64::MIN..=i64::MAX).into());
+		let decoded = decode_assignment(&unrestricted, &full_width).unwrap();
+		assert_eq!(int_set(&decoded).unwrap(), full_width);
+	}
 
 	#[test]
 	fn float_domains_preserve_ranges_and_validate_assignments() {

@@ -737,12 +737,9 @@ function var int: sum(array [$T] of var int: x) = mzn_sum_t(array1d(x));
 function var int: sum(array [int] of var int: x) = mzn_sum_t(array1d(x));
 function var int: sum(array [int] of var opt int: x) = sum (xi in array1d(x)) (xi default 0);
 
-function var int: mzn_sum_t(
-	array [int] of var int: x,
-)
-	:: promise_total =
+function var int: mzn_sum_t(array [int] of var int: x) :: promise_total =
 	let {
-		var int: r;
+		var sum(lb(x))..sum(ub(x)): r;
 		constraint int_lin_eq([1 | x_i in x] ++ [-1], array1d(x) ++ [r], 0);
 	} in r;
 
@@ -774,7 +771,7 @@ function var float: sum(array [int] of var float: x) = mzn_sum_float_t(array1d(x
 
 function var float: mzn_sum_float_t(array [int] of var float: x) :: promise_total =
 	let {
-		var float: r;
+		var sum(lb(x))..sum(ub(x)): r;
 		constraint float_lin_eq([1.0 | x_i in x] ++ [-1.0], array1d(x) ++ [r], 0.0);
 	} in r;
 
@@ -803,7 +800,7 @@ function var int: mzn_neg_t(
 )
 	:: promise_total =
 	let {
-		var int: r;
+		var -ub(x)..-lb(x): r;
 		constraint int_lin_eq([-1, -1], [x, r], 0);
 	} in r;
 
@@ -816,7 +813,7 @@ function var float: mzn_neg_float_t(
 )
 	:: promise_total =
 	let {
-		var float: r;
+		var -ub(x)..-lb(x): r;
 		constraint float_lin_eq([-1.0, -1.0], [x, r], 0.0);
 	} in r;
 
@@ -824,15 +821,15 @@ function var float: mzn_neg_float_t(
 
 function var int: '-'(var int: x, var int: y) = mzn_sub_t(x, y);
 
-function var int: mzn_sub_t(
-	var int: x,
-	var int: y,
-)
-	:: promise_total =
+function var int: mzn_sub_t(var int: x, var int: y) :: promise_total =
 	let {
-		var int: r;
+		var compute_sub_int_bounds(x, y): r;
 		constraint int_lin_eq([1, -1, -1], [x, y, r], 0);
 	} in r;
+
+function set of int: compute_sub_int_bounds(var int: x, var int: y) =
+	if lb(x) = -infinity \/ ub(y) = infinity then -infinity else lb(x) - ub(y) endif ..
+		if ub(x) = infinity \/ lb(y) = -infinity then infinity else ub(x) - lb(y) endif;
 
 % Subtraction of floats
 
@@ -840,23 +837,31 @@ function var float: '-'(var float: x, var float: y) = mzn_sub_float_t(x, y);
 
 function var float: mzn_sub_float_t(var float: x, var float: y) :: promise_total =
 	let {
-		var float: r;
+		var compute_sub_float_bounds(x, y): r;
 		constraint float_lin_eq([1.0, -1.0, -1.0], [x, y, r], 0.0);
 	} in r;
+
+function set of float: compute_sub_float_bounds(var float: x, var float: y) =
+	if lb(x) = -infinity \/ ub(y) = infinity then -infinity else lb(x) - ub(y) endif ..
+		if ub(x) = infinity \/ lb(y) = -infinity then infinity else ub(x) - lb(y) endif;
 
 % Product of integers
 
 function var int: '*'(var int: x, var int: y) = mzn_mul_t(x, y);
 
-function var int: mzn_mul_t(
-	var int: x,
-	var int: y,
-)
-	:: promise_total =
+function var int: mzn_mul_t(var int: x, var int: y) :: promise_total =
 	let {
-		var int: r;
+		var compute_mul_bounds(x, y): r;
 		constraint int_times(x, y, r);
 	} in r;
+
+function set of int: compute_mul_bounds(var int: x, var int: y) =
+	let {
+		int: a = if lb(x) = -infinity \/ lb(y) = -infinity then -infinity else lb(x) * lb(y) endif;
+		int: b = if lb(x) = -infinity \/ ub(y) = infinity then infinity else lb(x) * ub(y) endif;
+		int: c = if ub(x) = infinity \/ lb(y) = -infinity then -infinity else ub(x) * lb(y) endif;
+		int: d = if ub(x) = infinity \/ ub(y) = infinity then infinity else ub(x) * ub(y) endif;
+	} in min([a, b, c, d])..max([a, b, c, d]);
 
 function int: product(array [$T] of int: x) = product(array1d(x));
 
@@ -880,9 +885,18 @@ function var float: '*'(var float: x, var float: y) = mzn_mul_float_t(x, y);
 
 function var float: mzn_mul_float_t(var float: x, var float: y) :: promise_total =
 	let {
-		var float: r;
+		var compute_mul_float_bounds(x, y): r;
 		constraint float_times(x, y, r);
 	} in r;
+
+function set of float: compute_mul_float_bounds(var float: x, var float: y) =
+	let {
+		float: a =
+			if lb(x) = -infinity \/ lb(y) = -infinity then -infinity else lb(x) * lb(y) endif;
+		float: b = if lb(x) = -infinity \/ ub(y) = infinity then infinity else lb(x) * ub(y) endif;
+		float: c = if ub(x) = infinity \/ lb(y) = -infinity then -infinity else ub(x) * lb(y) endif;
+		float: d = if ub(x) = infinity \/ ub(y) = infinity then infinity else ub(x) * ub(y) endif;
+	} in min([a, b, c, d])..max([a, b, c, d]);
 
 function float: product(array [$T] of float: x) = product(array1d(x));
 
@@ -908,13 +922,9 @@ function int: mod_internal(int: x, int: y) = x - y * div_internal_int(x, y);
 
 function var int: '^'(var int: x, var int: y) = mzn_pow_t(x, y);
 
-function var int: mzn_pow_t(
-	var int: x,
-	var int: y,
-)
-	:: promise_total =
+function var int: mzn_pow_t(var int: x, var int: y) :: promise_total =
 	let {
-		var int: r;
+		var compute_pow_bounds(x, y): r;
 		constraint int_pow(x, y, r);
 	} in r;
 
@@ -924,7 +934,7 @@ function var float: '^'(var float: x, var float: y) = mzn_pow_float_t(x, y);
 
 function var float: mzn_pow_float_t(var float: x, var float: y) :: promise_total =
 	let {
-		var float: r;
+		var compute_pow_float_bounds(x, y): r;
 		constraint float_pow(x, y, r);
 	} in r;
 
@@ -1184,6 +1194,32 @@ function set of int: compute_pow_bounds(var int: x, var int: y) =
 						if lb(x) < 0 /\ lb(y) = ub(y) /\ ub(x) >= 0 /\ lb(y) > 0 then {0} else {} endif
 					);
 		} in if candidates = {} then {} else min(candidates)..max(candidates) endif
+	endif;
+
+function set of float: compute_pow_float_bounds(var float: x, var float: y) =
+	if lb(x) > 0.0 /\ (ub(x) != infinity \/ lb(y) != -infinity) then
+		let {
+			any: a = if lb(y) = -infinity then 0.0 else lb(x) ^ lb(y) endif;
+			any: b = if ub(y) = infinity then infinity else lb(x) ^ ub(y) endif;
+			any: c =
+				if ub(x) = infinity then
+					infinity
+				elseif lb(y) = -infinity then
+					0.0
+				else
+					ub(x) ^ lb(y)
+				endif;
+			any: d =
+				if ub(x) = infinity then
+					infinity
+				elseif ub(y) = infinity then
+					infinity
+				else
+					ub(x) ^ ub(y)
+				endif;
+		} in min([a, b, c, d])..max([a, b, c, d])
+	else
+		let { float: inf = infinity } in -inf..inf
 	endif;
 
 function array [int] of any $T: concat_index_1(

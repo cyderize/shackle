@@ -81,6 +81,11 @@
 				"enablement": "editorLangId == minizinc"
 			},
 			{
+				"command": "minizincLanguageServer.viewNanoZinc",
+				"title": "MiniZinc: View NanoZinc",
+				"enablement": "editorLangId == minizinc"
+			},
+			{
 				"command": "minizincLanguageServer.viewMir",
 				"title": "MiniZinc: View MIR",
 				"enablement": "editorLangId == minizinc"

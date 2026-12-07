@@ -18,7 +18,9 @@ log = {workspace = true}
 lsp-server = "0.10.0"
 lsp-types = "0.97"
 miette = {workspace = true}
+serde = {workspace = true}
 serde_json = {workspace = true}
+shackle = {workspace = true}
 shackle-diagnostics = {workspace = true}
 shackle-fmt = {workspace = true}
 shackle-hir = {workspace = true}
@@ -32,6 +34,7 @@ threadpool = "1.8.1"
 
 [dev-dependencies]
 expect-test = "1.5.1"
+tempfile = "3.27.0"
 
 [lints]
 workspace = true

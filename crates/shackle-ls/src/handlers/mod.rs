@@ -13,13 +13,14 @@ mod view_cst;
 mod view_format_ir;
 mod view_hir;
 mod view_mir;
+mod view_nanozinc;
 mod view_scope;
 mod view_thir;
 
 pub(crate) use self::{
 	completions::*, format::*, goto_definition::*, hover::*, inlay_hints::*, references::*,
 	rename_symbol::*, semantic_tokens::*, signature_help::*, vfs::*, view_ast::*, view_cst::*,
-	view_format_ir::*, view_hir::*, view_mir::*, view_scope::*, view_thir::*,
+	view_format_ir::*, view_hir::*, view_mir::*, view_nanozinc::*, view_scope::*, view_thir::*,
 };
 
 #[cfg(test)]
@@ -49,7 +50,7 @@ pub(crate) mod tests {
 
 	impl FileHandler for MockFileHandler {
 		fn read_file(&self, path: &Path) -> Result<String> {
-			if path == PathBuf::from_str("test.mzn").unwrap() {
+			if path == Path::new("test.mzn") || path == Path::new("/test.mzn") {
 				return Ok(self.0.clone());
 			}
 			std::fs::read_to_string(path).map_err(|err| {
@@ -74,6 +75,7 @@ pub(crate) mod tests {
 	}
 
 	struct MockDatabase {
+		model: String,
 		db: CompilerDatabase,
 		options: LanguageServerOptions,
 	}
@@ -96,7 +98,8 @@ pub(crate) mod tests {
 		}
 
 		fn new_scratch_database(&self) -> CompilerDatabase {
-			let mut db = CompilerDatabase::default();
+			let mut db =
+				CompilerDatabase::with_file_handler(Arc::new(MockFileHandler(self.model.clone())));
 			CompilerSettings::copy_to(&self.db, &mut db);
 			db
 		}
@@ -116,6 +119,7 @@ pub(crate) mod tests {
 		R: lsp_types::request::Request,
 	{
 		let mut db = MockDatabase {
+			model: model.to_owned(),
 			db: CompilerDatabase::with_file_handler(Arc::new(MockFileHandler(model.to_owned()))),
 			options: LanguageServerOptions {
 				// The mock model file below is registered under a relative path, so

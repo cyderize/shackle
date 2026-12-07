@@ -79,3 +79,21 @@ impl Request for ViewMir {
 
 	const METHOD: &'static str = "shackle-ls/viewMir";
 }
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ViewNanoZincParams {
+	#[serde(flatten)]
+	pub document: TextDocumentPositionParams,
+	#[serde(default)]
+	pub data_uri: Option<lsp_types::Uri>,
+}
+
+/// Request to view NanoZinc for a file
+pub(crate) enum ViewNanoZinc {}
+
+impl Request for ViewNanoZinc {
+	type Params = ViewNanoZincParams;
+	type Result = String;
+	const METHOD: &'static str = "shackle-ls/viewNanoZinc";
+}

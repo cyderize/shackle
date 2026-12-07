@@ -78,6 +78,14 @@ pub struct Model {
 }
 
 impl Model {
+	/// Create a model from an existing compiler database.
+	pub fn from_database(db: CompilerDatabase) -> Model {
+		Model {
+			db,
+			target: CompileTarget::MicroZinc,
+		}
+	}
+
 	/// Create a Model from the file at the given path
 	pub fn from_file(path: PathBuf) -> Model {
 		let mut db = CompilerDatabase::default();

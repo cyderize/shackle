@@ -15,6 +15,7 @@ import { handleThirViewCommand } from "./view-thir"
 import { handleScopeViewCommand } from "./view-scope"
 import { handleFormatIrViewCommand } from "./view-format-ir"
 import { handleMirViewCommand } from "./view-mir"
+import { handleNanoZincViewCommand } from "./view-nanozinc"
 
 let client: LanguageClient
 
@@ -96,6 +97,9 @@ export async function activate(context: ExtensionContext) {
 		)
 	)
 	context.subscriptions.push(
+		commands.registerCommand("minizincLanguageServer.viewNanoZinc", () =>
+			handleNanoZincViewCommand(client)
+		),
 		commands.registerCommand("minizincLanguageServer.viewMir", () =>
 			handleMirViewCommand(client)
 		)

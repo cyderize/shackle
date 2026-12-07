@@ -519,6 +519,48 @@ fn unrestricted_and_one_sided_float_domains_can_be_constrained() {
 
 #[test]
 #[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
+fn integer_set_decisions_follow_solver_capabilities() {
+	let set = fznso::Type::new(fznso::TypeBase::FznsoTypeBaseInt)
+		.decision(true)
+		.set(true);
+	if !supports_decision(set) {
+		let error = program("var set of 1..5: s; solve satisfy;")
+			.run(|_| Ok(()))
+			.unwrap_err();
+		assert!(
+			error
+				.to_string()
+				.contains("does not support decision type var set of int"),
+			"{error}"
+		);
+		return;
+	}
+
+	let (_, results) = solutions(
+		"set of int: allowed = {1, 3, 5};
+		var set of allowed: s;
+		var 3..4: member;
+		constraint member in s;
+		constraint s subset {1, 3, 4};
+		constraint card(s) = 2;
+		solve :: set_search([s], input_order, indomain_min, complete) satisfy;",
+	);
+	assert_eq!(
+		results[0]["s"],
+		Value::Set([1..=1, 3..=3].into_iter().collect())
+	);
+	assert_eq!(results[0]["member"], Value::Integer(3));
+
+	let (_, results) =
+		solutions("set of int: allowed = {}; var set of allowed: empty; solve satisfy;");
+	assert_eq!(
+		results[0]["empty"],
+		Value::Set(std::iter::empty::<std::ops::RangeInclusive<i64>>().collect())
+	);
+}
+
+#[test]
+#[ignore = "requires SHACKLE_FZNSO_LIBRARY and MZN_STDLIB_DIR"]
 fn binds_both_data_formats_and_reports_output_errors() {
 	let dir = tempfile::tempdir().unwrap();
 	for (file, data, expected) in [

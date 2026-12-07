@@ -1079,37 +1079,6 @@ function $$E: arg_max_internal(array [$$E] of $T: xs) =
 function $T: min($T: x, $T: y) = if x < y then x else y endif;
 function $T: max($T: x, $T: y) = if x < y then y else x endif;
 
-function $$E: min_internal_set(set of $$E: s) = mzn_element_internal(set2array(s), 1);
-function $$E: max_internal_set(set of $$E: s) = mzn_element_internal(set2array(s), card(s));
-
-function $T: min_internal_array(array [$$E] of $T: x) =
-	let {
-		any: xx = array1d(x);
-	} in if length(xx) = 1 then
-		mzn_element_internal(xx, 1)
-	elseif length(x) = 2 then
-		min(mzn_element_internal(xx, 1), mzn_element_internal(xx, 2))
-	else
-		min_internal_array(
-			[min(mzn_element_internal(xx, 1), mzn_element_internal(xx, 2))] ++
-				mzn_slice_internal(xx, [3..length(xx)]),
-		)
-	endif;
-
-function $T: max_internal_array(array [$$E] of $T: x) =
-	let {
-		any: xx = array1d(x);
-	} in if length(xx) = 1 then
-		mzn_element_internal(xx, 1)
-	elseif length(x) = 2 then
-		max(mzn_element_internal(xx, 1), mzn_element_internal(xx, 2))
-	else
-		max_internal_array(
-			[max(mzn_element_internal(xx, 1), mzn_element_internal(xx, 2))] ++
-				mzn_slice_internal(xx, [3..length(xx)]),
-		)
-	endif;
-
 function set of int: compute_div_bounds(var int: x, var int: y) =
 	if lb(x) = -infinity \/ ub(x) = infinity \/ lb(y) = -infinity \/ ub(y) = infinity then
 		-infinity..infinity

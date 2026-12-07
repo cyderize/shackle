@@ -665,8 +665,6 @@ function int: 'product<array [int] of int>'(array [int] of int: x) :: promise_to
 			} in 'product<array [int] of int>'(_DECL_9) :: mzn_forward_annotations
 		endif
 	endif;
-function int: 'min_internal_set<set of int>'(set of int: s) :: promise_total =
-	let { array [int] of int: _DECL_1 = set2array(s) } in mzn_element_internal(_DECL_1, 1);
 function int: 'min_root<set of int>'(
 	set of int: s,
 )
@@ -685,7 +683,7 @@ function int: 'min_root<set of int>'(
 					constraint true;
 				} in mzn_root
 			endif;
-	} in 'min_internal_set<set of int>'(s) :: mzn_forward_annotations;
+	} in min_internal_set(s);
 function bool: 'subset<set of int, set of int>'(set of int: x, set of int: y) :: promise_total =
 	let {
 		array [int] of tuple(int, int): xr = 'mzn_set_to_ranges<set of int>'(x);
@@ -918,11 +916,6 @@ function int: 'div_root<int, int>'(int: x, int: y) :: promise_total =
 				} in mzn_root
 			endif;
 	} in div_internal_int(x, y);
-function int: 'max_internal_set<set of int>'(set of int: s) :: promise_total =
-	let {
-		array [int] of int: _DECL_1 = set2array(s);
-		int: _DECL_2 = card(s);
-	} in mzn_element_internal(_DECL_1, _DECL_2);
 function int: 'max_root<set of int>'(
 	set of int: s,
 )
@@ -941,7 +934,7 @@ function int: 'max_root<set of int>'(
 					constraint true;
 				} in mzn_root
 			endif;
-	} in 'max_internal_set<set of int>'(s) :: mzn_forward_annotations;
+	} in max_internal_set(s);
 function tuple(bool, int): 'max<set of int>'(set of int: s) :: promise_total =
 	let {
 		int: _DECL_4 = card(s);
@@ -960,12 +953,7 @@ function tuple(bool, int): 'max<set of int>'(set of int: s) :: promise_total =
 			endif;
 		bool: _DECL_8 = 'forall<array [int] of bool>'([_DECL_7]);
 		bool: _DECL_9 = 'forall<array [int] of bool>'([_DECL_7]);
-		int: _DECL_10 =
-			if _DECL_9 then
-				'max_internal_set<set of int>'(s) :: mzn_forward_annotations
-			else
-				0
-			endif;
+		int: _DECL_10 = if _DECL_9 then max_internal_set(s) else 0 endif;
 	} in (_DECL_8, _DECL_10);
 function tuple(bool, int): 'min<set of int>'(set of int: s) :: promise_total =
 	let {
@@ -985,12 +973,7 @@ function tuple(bool, int): 'min<set of int>'(set of int: s) :: promise_total =
 			endif;
 		bool: _DECL_8 = 'forall<array [int] of bool>'([_DECL_7]);
 		bool: _DECL_9 = 'forall<array [int] of bool>'([_DECL_7]);
-		int: _DECL_10 =
-			if _DECL_9 then
-				'min_internal_set<set of int>'(s) :: mzn_forward_annotations
-			else
-				0
-			endif;
+		int: _DECL_10 = if _DECL_9 then min_internal_set(s) else 0 endif;
 	} in (_DECL_8, _DECL_10);
 function bool: mzn_set_is_contiguous(set of int: X) :: promise_total =
 	let {
@@ -1160,64 +1143,6 @@ function array [
 					} in mzn_element_internal(_DECL_35, _DECL_36)
 				endif,
 	];
-function bool: 'max<bool, bool>'(bool: x, bool: y) :: promise_total =
-	let { bool: _DECL_1 = '<'(x, y) } in if _DECL_1 then y else x endif;
-function array [int] of bool: '++<array [int] of bool, array [int] of bool>'(
-	array [int] of bool: x,
-	array [int] of bool: y,
-) :: promise_total =
-	[
-		_DECL_13 |
-			xx = 'array1d<array [int] of bool>'(x) :: mzn_forward_annotations,
-			yy = 'array1d<array [int] of bool>'(y) :: mzn_forward_annotations,
-			_DECL_3 = 1,
-			_DECL_4 = length(x),
-			_DECL_5 = length(y),
-			_DECL_6 = '+'(_DECL_4, _DECL_5),
-			_DECL_7 = range_internal_int(_DECL_3, _DECL_6),
-			i in _DECL_7,
-			_DECL_11 = length(x),
-			_DECL_12 = '<=<int, int>'(i, _DECL_11) :: mzn_forward_annotations,
-			_DECL_13 =
-				if _DECL_12 then
-					mzn_element_internal(xx, i)
-				else
-					let {
-						int: _DECL_9 = length(x);
-						int: _DECL_10 = '-'(i, _DECL_9);
-					} in mzn_element_internal(yy, _DECL_10)
-				endif,
-	];
-function bool: 'max_internal_array<array [int] of bool>'(array [int] of bool: x) :: promise_total =
-	let {
-		array [int] of bool: xx = 'array1d<array [int] of bool>'(x);
-		int: _DECL_14 = length(xx);
-		bool: _DECL_15 = '='(_DECL_14, 1);
-	} in if _DECL_15 then
-		mzn_element_internal(xx, 1)
-	else
-		let {
-			int: _DECL_10 = length(x);
-			bool: _DECL_11 = '='(_DECL_10, 2);
-		} in if _DECL_11 then
-			let {
-				bool: _DECL_12 = mzn_element_internal(xx, 1);
-				bool: _DECL_13 = mzn_element_internal(xx, 2);
-			} in 'max<bool, bool>'(_DECL_12, _DECL_13) :: mzn_forward_annotations
-		else
-			let {
-				bool: _DECL_2 = mzn_element_internal(xx, 1);
-				bool: _DECL_3 = mzn_element_internal(xx, 2);
-				bool: _DECL_4 = 'max<bool, bool>'(_DECL_2, _DECL_3);
-				int: _DECL_5 = 3;
-				int: _DECL_6 = length(xx);
-				set of int: _DECL_7 = range_internal_int(_DECL_5, _DECL_6);
-				array [int] of bool: _DECL_8 = mzn_slice_internal(xx, [_DECL_7]);
-				array [int] of bool: _DECL_9 =
-					'++<array [int] of bool, array [int] of bool>'([_DECL_4], _DECL_8);
-			} in 'max_internal_array<array [int] of bool>'(_DECL_9) :: mzn_forward_annotations
-		endif
-	endif;
 function bool: 'max<array [int] of bool>'(array [int] of bool: x) :: promise_total =
 	let {
 		int: _DECL_4 = length(x);
@@ -1239,7 +1164,7 @@ function bool: 'max<array [int] of bool>'(array [int] of bool: x) :: promise_tot
 			if _DECL_8 then
 				let {
 					array [int] of bool: _DECL_9 = 'array1d<array [int] of bool>'(x);
-				} in 'max_internal_array<array [int] of bool>'(_DECL_9) :: mzn_forward_annotations
+				} in max_internal_array(_DECL_9)
 			else
 				false
 			endif;
@@ -1279,6 +1204,32 @@ function int: arg_max_root(array [int] of bool: xs) :: promise_total =
 				} in mzn_root
 			endif;
 	} in arg_max_internal_root(xs) :: mzn_forward_annotations;
+function array [int] of bool: '++<array [int] of bool, array [int] of bool>'(
+	array [int] of bool: x,
+	array [int] of bool: y,
+) :: promise_total =
+	[
+		_DECL_13 |
+			xx = 'array1d<array [int] of bool>'(x) :: mzn_forward_annotations,
+			yy = 'array1d<array [int] of bool>'(y) :: mzn_forward_annotations,
+			_DECL_3 = 1,
+			_DECL_4 = length(x),
+			_DECL_5 = length(y),
+			_DECL_6 = '+'(_DECL_4, _DECL_5),
+			_DECL_7 = range_internal_int(_DECL_3, _DECL_6),
+			i in _DECL_7,
+			_DECL_11 = length(x),
+			_DECL_12 = '<=<int, int>'(i, _DECL_11) :: mzn_forward_annotations,
+			_DECL_13 =
+				if _DECL_12 then
+					mzn_element_internal(xx, i)
+				else
+					let {
+						int: _DECL_9 = length(x);
+						int: _DECL_10 = '-'(i, _DECL_9);
+					} in mzn_element_internal(yy, _DECL_10)
+				endif,
+	];
 function tuple(string, array [int] of tuple(int, int)): mzn_unpack_enum_root(
 	tuple(int, array [int] of tuple(string, array [int] of tuple(int, set of int), int)): e,
 	int: v,

@@ -57,8 +57,6 @@ function int: 'mod_root<int, int>'(int: x, int: y) :: promise_total =
 				} in mzn_root
 			endif;
 	} in mod_internal(x, y) :: mzn_forward_annotations;
-function int: 'min_internal_set<set of int>'(set of int: s) :: promise_total =
-	let { array [int] of int: _DECL_1 = set2array(s) } in mzn_element_internal(_DECL_1, 1);
 function int: 'min_root<set of int>'(
 	set of int: s,
 )
@@ -77,12 +75,7 @@ function int: 'min_root<set of int>'(
 					constraint true;
 				} in mzn_root
 			endif;
-	} in 'min_internal_set<set of int>'(s) :: mzn_forward_annotations;
-function int: 'max_internal_set<set of int>'(set of int: s) :: promise_total =
-	let {
-		array [int] of int: _DECL_1 = set2array(s);
-		int: _DECL_2 = card(s);
-	} in mzn_element_internal(_DECL_1, _DECL_2);
+	} in min_internal_set(s);
 function int: 'max_root<set of int>'(
 	set of int: s,
 )
@@ -101,7 +94,7 @@ function int: 'max_root<set of int>'(
 					constraint true;
 				} in mzn_root
 			endif;
-	} in 'max_internal_set<set of int>'(s) :: mzn_forward_annotations;
+	} in max_internal_set(s);
 function bool: 'forall<array [int] of bool>'(array [int] of bool: x) :: promise_total =
 	let {
 		array [int] of bool: _DECL_3 = [

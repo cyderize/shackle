@@ -66,9 +66,11 @@ Integer constants and range endpoints use FZnSO's signed 64-bit representation.
 Unrestricted integer domains are passed as absent, leaving the default integer
 range to the solver. One-sided domains and holes are preserved in explicit range
 sets; the bridge performs no bound inference or backend-independent narrowing.
-Each solver's numeric limits still apply. Float/set decisions, output sections,
-and arbitrary MiniZinc command arguments are not yet supported. Solutions expose
-named MiniZinc outputs. Solver decisions needed for
+Float decisions and objectives require a solver that advertises them. Float
+domains preserve disjoint ranges, and unrestricted domains use the solver
+default. Each solver's numeric limits still apply. Set decisions, output
+sections, and arbitrary MiniZinc command arguments are not yet supported.
+Solutions expose named MiniZinc outputs. Solver decisions needed for
 those outputs, deferred output evaluation, and the objective are marked
 `in_solution`; auxiliary decisions remain in the model without being requested
 in solutions. NanoZinc printing retains the FlatZinc `:: output_var` spelling.

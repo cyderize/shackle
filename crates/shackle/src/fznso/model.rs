@@ -3,8 +3,9 @@ use ::fznso::{DecisionIdx, LayeredModel, Model as _, OwnedAnnotation, OwnedValue
 use rangelist::IntervalIterator;
 use rustc_hash::FxHashMap;
 use shackle_runtime::{
-	DataView, IntVal, Value,
+	DataView, FloatVal, IntVal, Value,
 	nanozinc::{Constraint, DefiningConstraints, Item, NanoZinc, Solve},
+	value::FloatSetView,
 };
 
 use super::{Capabilities, dispatch, error};
@@ -12,8 +13,10 @@ use crate::Result;
 
 const I: Type = Type::new(TypeBase::FznsoTypeBaseInt);
 const B: Type = Type::new(TypeBase::FznsoTypeBaseBool);
+const F: Type = Type::new(TypeBase::FznsoTypeBaseFloat);
 const VI: Type = I.decision(true);
 const VB: Type = B.decision(true);
+const VF: Type = F.decision(true);
 
 pub(super) struct Adapter {
 	pub model: LayeredModel,
@@ -55,13 +58,21 @@ impl Adapter {
 		}
 		let objective = match nanozinc.solve() {
 			Solve::Satisfy { .. } => None,
-			Solve::Minimize { objective, .. } => Some(("int_minimize", objective)),
-			Solve::Maximize { objective, .. } => Some(("int_maximize", objective)),
+			Solve::Minimize { objective, .. } => Some(objective_argument(
+				objective,
+				"int_minimize",
+				"float_minimize",
+			)),
+			Solve::Maximize { objective, .. } => Some(objective_argument(
+				objective,
+				"int_maximize",
+				"float_maximize",
+			)),
 		};
 		for annotation in nanozinc.solve().annotations() {
 			adapter.discover(annotation, &mut groups, &mut constraints)?;
 		}
-		if let Some((_, value)) = objective {
+		if let Some((_, _, value)) = objective {
 			adapter.discover(value, &mut groups, &mut constraints)?;
 		}
 		for constraint in constraints {
@@ -72,7 +83,7 @@ impl Adapter {
 			adapter.append_solve_annotation(annotation, ir, &mut annotations)?;
 		}
 		let (ident, argument) = match objective {
-			Some((name, value)) => (Some(name), adapter.value(value, VI)?),
+			Some((name, ty, value)) => (Some(name), adapter.value(value, ty)?),
 			None => (None, OwnedValue::None),
 		};
 		adapter.model.set_objective(ident, argument, annotations);
@@ -131,8 +142,15 @@ impl Adapter {
 		boolean: bool,
 		ir: &shackle_ir::Program,
 	) -> Result<OwnedValue> {
-		match value.deref() {
-			DataView::BoolVar(_) | DataView::IntVar(_) => {}
+		let decision_type = match value.deref() {
+			DataView::BoolVar(_) | DataView::IntVar(_) => {
+				if boolean {
+					VB
+				} else {
+					VI
+				}
+			}
+			DataView::FloatVar(_) if !boolean => VF,
 			DataView::Int(IntVal::Int(n)) => {
 				return match (boolean, n) {
 					(true, 0 | 1) => Ok(OwnedValue::Bool(n == 1)),
@@ -152,14 +170,7 @@ impl Adapter {
 					.map(OwnedValue::List);
 			}
 			DataView::IntSet(_) if !boolean => return int_set(value),
-			DataView::FloatSet(values) if !boolean => {
-				return Ok(OwnedValue::FloatSet(
-					values
-						.intervals()
-						.map(|r| f64::from(*r.start())..=f64::from(*r.end()))
-						.collect(),
-				));
-			}
+			DataView::FloatSet(values) if !boolean => return Ok(float_set(values)),
 			DataView::Annotation(call) if !boolean => {
 				let declaration = &ir.annotations[call.annotation];
 				let name = &ir.strings[declaration.name];
@@ -171,10 +182,10 @@ impl Adapter {
 				return Ok(OwnedValue::String(name.clone()));
 			}
 			_ => return Err(error("unsupported value in FZnSO annotation")),
-		}
+		};
 		// Release the variable view above before value() locks the variable.
 		// bool2int is a runtime no-op; an integer argument may need a proxy.
-		self.value(value, if boolean { VB } else { VI })
+		self.value(value, decision_type)
 	}
 
 	fn discover_constraint(
@@ -231,9 +242,33 @@ impl Adapter {
 				};
 				Some((v.ident(), VI, domain, v.in_solution()))
 			}
-			DataView::FloatVar(_) | DataView::IntSetVar(_) => {
+			DataView::FloatVar(v) => {
+				if self.ids.contains_key(&v.ident()) {
+					return Ok(());
+				}
+				let domain = v.domain().map_or(OwnedValue::None, |domain| {
+					let set = domain.as_float_set();
+					if set.intervals().next().is_some_and(|r| {
+						*r.start() == FloatVal::NEG_INFINITY && *r.end() == FloatVal::INFINITY
+					}) {
+						return OwnedValue::None;
+					}
+					// Limit infinite endpoints to the finite scalar values FZnSO can assign.
+					OwnedValue::FloatSet(
+						set.intervals()
+							.filter_map(|r| {
+								let start = f64::from(*r.start()).max(f64::MIN);
+								let end = f64::from(*r.end()).min(f64::MAX);
+								(start <= end).then_some(start..=end)
+							})
+							.collect(),
+					)
+				});
+				Some((v.ident(), VF, domain, v.in_solution()))
+			}
+			DataView::IntSetVar(_) => {
 				return Err(error(
-					"FZnSO initially supports only Boolean and integer decisions",
+					"FZnSO bridge does not yet support integer-set decisions",
 				));
 			}
 			DataView::Seq(seq) => {
@@ -292,11 +327,22 @@ impl Adapter {
 				.map(OwnedValue::List);
 		}
 		if ty.set_of {
-			return int_set(value);
+			return match ty.base {
+				TypeBase::FznsoTypeBaseInt => int_set(value),
+				TypeBase::FznsoTypeBaseFloat => match value.deref() {
+					DataView::FloatSet(set) => Ok(float_set(set)),
+					_ => Err(error("expected a float range set")),
+				},
+				_ => Err(error("unsupported FZnSO set element type")),
+			};
 		}
 		let (index, actual) = match value.deref() {
 			DataView::BoolVar(v) => (self.ids[&v.ident()], VB),
 			DataView::IntVar(v) => (self.ids[&v.ident()], VI),
+			DataView::FloatVar(v) => (self.ids[&v.ident()], VF),
+			DataView::Float(n) if ty.base == F.base && n.is_finite() => {
+				return Ok(OwnedValue::Float(n.into()));
+			}
 			DataView::Int(IntVal::Int(i)) => {
 				return match ty.base {
 					TypeBase::FznsoTypeBaseBool if i == 0 || i == 1 => Ok(OwnedValue::Bool(i == 1)),
@@ -353,7 +399,9 @@ impl Adapter {
 			.zip(types)
 			.map(|(value, ty)| self.value(value, *ty))
 			.collect::<Result<_>>()?;
-		if (name.starts_with("int_lin_") || name.starts_with("bool_lin_"))
+		if (name.starts_with("int_lin_")
+			|| name.starts_with("bool_lin_")
+			|| name.starts_with("float_lin_"))
 			&& let [OwnedValue::List(coeffs), OwnedValue::List(values), ..] = args.as_slice()
 			&& coeffs.len() != values.len()
 		{
@@ -442,6 +490,17 @@ impl Adapter {
 	}
 }
 
+fn objective_argument<'a>(
+	value: &'a Value,
+	integer: &'static str,
+	float: &'static str,
+) -> (&'static str, Type, &'a Value) {
+	match value.deref() {
+		DataView::Float(_) | DataView::FloatVar(_) => (float, VF, value),
+		_ => (integer, VI, value),
+	}
+}
+
 fn accepts(model: &LayeredModel, value: &OwnedValue, ty: Type) -> bool {
 	match value {
 		OwnedValue::List(values) => {
@@ -453,7 +512,9 @@ fn accepts(model: &LayeredModel, value: &OwnedValue, ty: Type) -> bool {
 		}
 		OwnedValue::Int(_) => !ty.list_of && !ty.set_of && ty.base == I.base,
 		OwnedValue::Bool(_) => !ty.list_of && !ty.set_of && ty.base == B.base,
+		OwnedValue::Float(n) => !ty.list_of && !ty.set_of && ty.base == F.base && n.is_finite(),
 		OwnedValue::IntSet(_) => !ty.list_of && ty.set_of && ty.base == I.base,
+		OwnedValue::FloatSet(_) => !ty.list_of && ty.set_of && ty.base == F.base,
 		_ => false,
 	}
 }
@@ -488,6 +549,14 @@ fn int_set(value: &Value) -> Result<OwnedValue> {
 	Ok(OwnedValue::IntSet(ranges.into_iter().collect()))
 }
 
+fn float_set(set: FloatSetView<'_>) -> OwnedValue {
+	OwnedValue::FloatSet(
+		set.intervals()
+			.map(|r| f64::from(*r.start())..=f64::from(*r.end()))
+			.collect(),
+	)
+}
+
 pub(super) fn decode_assignment(variable: &Value, value: &OwnedValue) -> Result<Value> {
 	match (variable.deref(), value) {
 		(DataView::BoolVar(v), OwnedValue::Bool(b))
@@ -509,6 +578,21 @@ pub(super) fn decode_assignment(variable: &Value, value: &OwnedValue) -> Result<
 				)))
 			}
 		}
+		(DataView::FloatVar(v), OwnedValue::Float(n)) if n.is_finite() => {
+			let n = FloatVal::from(*n);
+			if v.domain().is_none_or(|domain| {
+				domain
+					.as_float_set()
+					.intervals()
+					.any(|range| range.contains(&n))
+			}) {
+				Ok(n.into())
+			} else {
+				Err(error(format!(
+					"FZnSO solution float {n} is outside its decision domain"
+				)))
+			}
+		}
 		_ => Err(error(
 			"FZnSO solution has a missing, incorrectly typed, or out-of-domain decision value",
 		)),
@@ -521,6 +605,67 @@ mod tests {
 
 	const AI: Type = I.list(true);
 	const AVI: Type = VI.list(true);
+
+	#[test]
+	fn float_domains_preserve_ranges_and_validate_assignments() {
+		let ir = ir("unused");
+		let mut nano = NanoZinc::default();
+		let bounded = nano.add_var_float(
+			[
+				FloatVal::from(0.0)..=1.0.into(),
+				FloatVal::from(3.0)..=4.0.into(),
+			]
+			.into_iter()
+			.collect(),
+			false,
+		);
+		let one_sided = nano.add_var_float(
+			[FloatVal::NEG_INFINITY..=5.0.into()].into_iter().collect(),
+			false,
+		);
+		let unrestricted = nano.add_var_float(shackle_runtime::value::FLOAT_SET_INF.clone(), false);
+		let empty = nano.add_var_float(shackle_runtime::value::FLOAT_SET_EMPTY.clone(), false);
+		let caps = Capabilities {
+			decisions: vec![VF],
+			..Default::default()
+		};
+		let adapter = Adapter::new(&nano, &ir, &caps).unwrap();
+		adapter.validate(&caps).unwrap();
+		let domains: Vec<_> = adapter
+			.model
+			.decisions()
+			.map(|d| OwnedValue::from(d.domain()))
+			.collect();
+		assert_eq!(
+			domains,
+			[
+				OwnedValue::FloatSet([0.0..=1.0, 3.0..=4.0].into_iter().collect()),
+				OwnedValue::FloatSet((f64::MIN..=5.0).into()),
+				OwnedValue::None,
+				OwnedValue::FloatSet(Default::default()),
+			]
+		);
+		for n in [0.0, 1.0, 3.0, 4.0] {
+			assert_eq!(
+				decode_assignment(&bounded, &OwnedValue::Float(n))
+					.unwrap()
+					.as_float(),
+				n.into()
+			);
+		}
+		for value in [
+			OwnedValue::Float(2.0),
+			OwnedValue::Float(f64::INFINITY),
+			OwnedValue::Float(f64::NAN),
+			OwnedValue::Int(3),
+			OwnedValue::None,
+		] {
+			assert!(decode_assignment(&bounded, &value).is_err());
+		}
+		assert!(decode_assignment(&one_sided, &OwnedValue::Float(6.0)).is_err());
+		assert!(decode_assignment(&unrestricted, &OwnedValue::Float(f64::MAX)).is_ok());
+		assert!(decode_assignment(&empty, &OwnedValue::Float(0.0)).is_err());
+	}
 
 	fn capabilities() -> Capabilities {
 		Capabilities {

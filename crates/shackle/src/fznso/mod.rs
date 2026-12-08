@@ -269,13 +269,7 @@ impl Program {
 					match event {
 						Event::Solution(values) => {
 							apply_assignments(&solution_variables, &values)?;
-							let item_count = interpreter.nanozinc().items().count();
-							interpreter
-								.eval(ir.output_entry_point, &[])
-								.map_err(runtime_error)?;
-							if interpreter.nanozinc().items().count() != item_count {
-								return Err(error("output evaluation added solver model items"));
-							}
+							evaluate_output(&mut interpreter)?;
 							let mut assignments = rustc_hash::FxHashMap::default();
 							for (name, ty) in &self.output_types {
 								let value = interpreter
@@ -371,6 +365,20 @@ fn apply_assignments(bindings: &[SolutionVariable], values: &[OwnedValue]) -> Re
 	Ok(())
 }
 
+fn evaluate_output(interpreter: &mut Interpreter<'_>) -> Result<()> {
+	let declaration_count = interpreter.nanozinc().declarations().len();
+	let constraint_count = interpreter.nanozinc().root_constraint_count();
+	interpreter
+		.eval(interpreter.program().output_entry_point, &[])
+		.map_err(runtime_error)?;
+	if interpreter.nanozinc().declarations().len() != declaration_count
+		|| interpreter.nanozinc().root_constraint_count() != constraint_count
+	{
+		return Err(error("output evaluation added solver model items"));
+	}
+	Ok(())
+}
+
 fn completion_status(
 	status: ::fznso::Status,
 	solutions: usize,
@@ -389,6 +397,81 @@ fn completion_status(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn output_evaluation_rejects_root_constraints_and_expired_declarations() {
+		use shackle_ir::{
+			Call, CallType, Expression, FreshVariable, Function, FunctionId, Instruction, SlotId,
+		};
+
+		let predicate = FunctionId::new(1);
+		let mut ir = shackle_ir::Program {
+			global_slot_count: 0,
+			inputs: vec![],
+			outputs: vec![],
+			functions: Default::default(),
+			annotations: Default::default(),
+			main_entry_point: predicate,
+			output_entry_point: predicate,
+			strings: Default::default(),
+		};
+		let name = ir.strings.insert("test");
+		let mut function = Function {
+			name,
+			boolean_parameters: vec![],
+			slot_count: 1,
+			promise_total: false,
+			body: Default::default(),
+			origins: Default::default(),
+		};
+		assert_eq!(ir.functions.insert(function.clone()), predicate);
+		let _ = function.body.insert(Instruction::ReturnRoot);
+		ir.main_entry_point = ir.functions.insert(function.clone());
+		for (instruction, (declarations, constraints)) in [
+			(
+				Instruction::Assign {
+					slot: SlotId::Relative(1.try_into().unwrap()),
+					expression: Expression::FreshVariable(FreshVariable::VarBool {
+						is_defined: false,
+					}),
+					in_solution: false,
+				},
+				(1, 0),
+			),
+			(
+				Instruction::Constraint {
+					expression: Expression::Call(Call {
+						function: predicate,
+						kind: CallType::Predicate,
+						arguments: vec![],
+						annotations: vec![],
+						forward_annotations: false,
+					}),
+				},
+				(0, 1),
+			),
+		] {
+			function.body = Default::default();
+			let _ = function.body.insert(instruction);
+			let _ = function.body.insert(Instruction::ReturnRoot);
+			ir.output_entry_point = ir.functions.insert(function.clone());
+			let mut interpreter = Interpreter::new(&ir);
+			let err = evaluate_output(&mut interpreter).unwrap_err();
+			assert!(
+				err.to_string()
+					.contains("output evaluation added solver model items")
+			);
+			assert_eq!(interpreter.nanozinc().declarations().len(), declarations);
+			assert_eq!(interpreter.nanozinc().root_constraint_count(), constraints);
+			assert!(
+				interpreter
+					.nanozinc()
+					.declarations()
+					.iter()
+					.all(|v| v.upgrade().is_none())
+			);
+		}
+	}
 
 	#[test]
 	fn completion_distinguishes_feasibility_from_exhaustion() {

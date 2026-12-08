@@ -167,9 +167,7 @@ fn optional_decompositions_match_upstream_reference_cases() {
 	let mut i = interpreter(&ir);
 	i.run().unwrap();
 	assert!(
-		i.nanozinc()
-			.items()
-			.all(|item| !matches!(item, crate::nanozinc::Item::Constraint(_))),
+		i.nanozinc().root_constraints().is_empty(),
 		"parameter checks must not defer work to a solver"
 	);
 }

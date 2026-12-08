@@ -773,11 +773,12 @@ impl<'a> Interpreter<'a> {
 		self.start_execution()?;
 		let owners = self.nanozinc.delayed_owners();
 		for owner in owners {
+			let is_root = self.nanozinc.is_root_owner(&owner);
 			let mut outputs = owner.outputs.clone();
 			let mut replacements = Vec::new();
 			for call in &owner.constraints {
 				if !call.is_delayed {
-					replacements.push(vec![call.clone()]);
+					replacements.push(call.clone());
 					continue;
 				}
 				self.nanozinc.begin_delayed_capture();
@@ -797,15 +798,15 @@ impl<'a> Interpreter<'a> {
 					return Err(err);
 				}
 				let captured = self.nanozinc.finish_delayed_capture();
-				if owner.group.is_some() {
-					outputs.extend(captured.variables_defined);
-					replacements.push(captured.constraints);
+				if is_root {
+					replacements.extend(captured.install());
 				} else {
-					replacements.push(captured.install());
+					outputs.extend(captured.variables_defined);
+					replacements.extend(captured.constraints);
 				}
 			}
 			self.nanozinc
-				.commit_delayed_owner(owner, replacements, outputs);
+				.commit_delayed_owner(owner, &replacements, &outputs);
 		}
 		Ok(())
 	}

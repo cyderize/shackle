@@ -4,7 +4,7 @@ use rangelist::IntervalIterator;
 use rustc_hash::FxHashMap;
 use shackle_runtime::{
 	DataView, FloatVal, IntVal, Value,
-	nanozinc::{Constraint, DefiningConstraints, Item, NanoZinc, Solve},
+	nanozinc::{Constraint, DefiningConstraints, NanoZinc, Solve},
 	value::FloatSetView,
 };
 
@@ -44,18 +44,14 @@ impl Adapter {
 		let mut groups = Vec::<DefiningConstraints>::new();
 		let mut constraints = Vec::new();
 		// Discover and retain all decisions before conversion can add proxies.
-		for item in nanozinc.items() {
-			match item {
-				Item::Variable(weak) => {
-					if let Some(value) = weak.upgrade() {
-						adapter.discover(&value, &mut groups, &mut constraints)?;
-					}
-				}
-				Item::Constraint(c) => {
-					adapter.discover_constraint(c, &mut groups, &mut constraints)?;
-					constraints.push(c.clone());
-				}
+		for weak in nanozinc.declarations() {
+			if let Some(value) = weak.upgrade() {
+				adapter.discover(&value, &mut groups, &mut constraints)?;
 			}
+		}
+		for constraint in nanozinc.root_constraints() {
+			adapter.discover_constraint(&constraint, &mut groups, &mut constraints)?;
+			constraints.push(constraint);
 		}
 		let objective = match nanozinc.solve() {
 			Solve::Satisfy { .. } => None,
@@ -300,6 +296,9 @@ impl Adapter {
 			for c in group.constraints() {
 				self.discover_constraint(&c, groups, constraints)?;
 				constraints.push(c);
+			}
+			for value in group.outputs().into_iter().chain(group.retained_inputs()) {
+				self.discover(&value, groups, constraints)?;
 			}
 		}
 		Ok(())
@@ -1034,6 +1033,28 @@ mod tests {
 	}
 
 	#[test]
+	fn literal_root_constraint_needs_no_decisions() {
+		let mut ir = ir("int_eq");
+		ir.functions[ir.main_entry_point].boolean_parameters = vec![false, false];
+		let mut nano = NanoZinc::default();
+		let caps = Capabilities {
+			constraints: vec![("int_eq".to_owned(), vec![I, I])],
+			..Default::default()
+		};
+		nano.add_constraint(ir.main_entry_point, [2.into(), 3.into()], [], false);
+		let printed = nano.print(&ir);
+		assert_eq!(printed.trim(), "constraint int_eq(2, 3);\n\nsolve satisfy;");
+		let adapter = Adapter::new(&nano, &ir, &caps).unwrap();
+		assert_eq!(adapter.model.decision_len(), 0);
+		assert_eq!(adapter.model.constraint_len(), 1);
+		assert_eq!(
+			adapter.model.constraints().next().unwrap().ident(),
+			"int_eq"
+		);
+		assert!(adapter.solution_variables.is_empty());
+	}
+
+	#[test]
 	fn objective_is_requested_without_a_named_output() {
 		let ir = ir("int_abs");
 		for minimize in [true, false] {
@@ -1130,8 +1151,11 @@ mod tests {
 		nano.push_pending();
 		let domain: Value = [IntVal::Int(1)..=IntVal::Int(3)].into_iter().collect();
 		let a = nano.add_var_int(domain.clone(), true);
-		let b = nano.add_var_int(domain, true);
+		let intervening = nano.add_var_int(domain.clone(), false);
+		let b = nano.add_var_int(domain.clone(), true);
+		let unused = nano.add_var_int(domain, true);
 		a.mark_in_solution();
+		intervening.mark_in_solution();
 		nano.add_constraint(
 			ir.main_entry_point,
 			[
@@ -1143,15 +1167,26 @@ mod tests {
 			false,
 		);
 		nano.pop_pending();
-		drop(b);
+		drop((b, unused));
 		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
-		assert_eq!(adapter.solution_variables.len(), 1);
-		assert_eq!(adapter.model.decision_len(), 2);
+		assert_eq!(adapter.solution_variables.len(), 2);
+		assert_eq!(adapter.model.decision_len(), 4);
 		assert!(adapter.model.decision_in_solution(adapter.ids[&1]));
-		assert!(!adapter.model.decision_in_solution(adapter.ids[&2]));
+		assert!(adapter.model.decision_in_solution(adapter.ids[&2]));
+		assert!(!adapter.model.decision_in_solution(adapter.ids[&3]));
+		assert!(!adapter.model.decision_in_solution(adapter.ids[&4]));
 		assert_eq!(adapter.model.constraint_len(), 1);
-		assert!(adapter.ids.contains_key(&1));
-		assert!(adapter.ids.contains_key(&2));
+		let mut solver_values = vec![OwnedValue::None; adapter.model.decision_len()];
+		solver_values[adapter.ids[&1].0] = OwnedValue::Int(2);
+		solver_values[adapter.ids[&2].0] = OwnedValue::Int(3);
+		let values = adapter
+			.solution_variables
+			.iter()
+			.map(|binding| solver_values[binding.decision.0].clone())
+			.collect::<Vec<_>>();
+		super::super::apply_assignments(&adapter.solution_variables, &values).unwrap();
+		assert_eq!(a.fix().unwrap(), Value::from(2));
+		assert_eq!(intervening.fix().unwrap(), Value::from(3));
 		drop((nano, a));
 		assert_eq!(
 			decode_assignment(&adapter.solution_variables[0].variable, &OwnedValue::Int(2))

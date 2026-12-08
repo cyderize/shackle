@@ -14,16 +14,26 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{DataView, Value, value::WeakValue};
 
-/// A NanoZinc model, which consists of a list of items (variables and constraints).
-#[derive(Debug, Default)]
+/// A NanoZinc model with weak variable declarations and a model-owned root group.
+#[derive(Debug)]
 pub struct NanoZinc {
-	items: Vec<Item>,
-	// A domain can represent a subsumed non-defining constraint. Keep that
-	// variable alive until the restriction is known to be redundant.
-	domain_roots: Vec<Value>,
+	declarations: Vec<WeakValue>,
+	root: DefiningConstraints,
 	next_id: AtomicU64,
 	pending: Vec<PendingNanoZinc>,
 	solve: Solve,
+}
+
+impl Default for NanoZinc {
+	fn default() -> Self {
+		Self {
+			declarations: Vec::new(),
+			root: DefiningConstraints::new(&FxHashSet::default(), &[]),
+			next_id: AtomicU64::new(0),
+			pending: Vec::new(),
+			solve: Solve::default(),
+		}
+	}
 }
 
 impl NanoZinc {
@@ -32,20 +42,11 @@ impl NanoZinc {
 	/// Register the root before removing the constraint. Repeated registrations
 	/// of the same variable are idempotent.
 	pub fn retain_domain(&mut self, variable: &Value) {
-		let weak = variable.downgrade();
 		assert!(
-			self.items
-				.iter()
-				.any(|item| matches!(item, Item::Variable(v) if *v == weak)),
+			self.declarations.contains(&variable.downgrade()),
 			"domain root must be a variable in this model"
 		);
-		if !self
-			.domain_roots
-			.iter()
-			.any(|root| root.same_identity(variable))
-		{
-			self.domain_roots.push(variable.clone());
-		}
+		self.root.retain_domain(variable);
 	}
 
 	/// Release a domain root once the restrictions it represents are redundant.
@@ -53,22 +54,13 @@ impl NanoZinc {
 	/// The caller is responsible for proving redundancy without relying on the
 	/// restrictions being removed. Returns whether a root was present.
 	pub fn release_domain(&mut self, variable: &Value) -> bool {
-		if let Some(index) = self
-			.domain_roots
-			.iter()
-			.position(|root| root.same_identity(variable))
-		{
-			let _ = self.domain_roots.swap_remove(index);
-			true
-		} else {
-			false
-		}
+		self.root.release_domain(variable)
 	}
 
 	/// Add a fresh boolean variable to the NanoZinc
 	pub fn add_var_bool(&mut self, is_defined: bool) -> Value {
 		let var = Value::new_bool_var(self.next_id.fetch_add(1, Ordering::Relaxed));
-		self.items.push(Item::Variable(var.downgrade()));
+		self.declarations.push(var.downgrade());
 		if is_defined {
 			let _ = self
 				.pending
@@ -83,7 +75,7 @@ impl NanoZinc {
 	/// Add a fresh integer variable to the NanoZinc
 	pub fn add_var_int(&mut self, domain: Value, is_defined: bool) -> Value {
 		let var = Value::new_int_var(self.next_id.fetch_add(1, Ordering::Relaxed), domain);
-		self.items.push(Item::Variable(var.downgrade()));
+		self.declarations.push(var.downgrade());
 		if is_defined {
 			let _ = self
 				.pending
@@ -98,7 +90,7 @@ impl NanoZinc {
 	/// Add a fresh float variable to the NanoZinc
 	pub fn add_var_float(&mut self, domain: Value, is_defined: bool) -> Value {
 		let var = Value::new_float_var(self.next_id.fetch_add(1, Ordering::Relaxed), domain);
-		self.items.push(Item::Variable(var.downgrade()));
+		self.declarations.push(var.downgrade());
 
 		if is_defined {
 			let _ = self
@@ -114,7 +106,7 @@ impl NanoZinc {
 	/// Add a fresh int set variable to the NanoZinc
 	pub fn add_var_set_of_int(&mut self, domain: Value, is_defined: bool) -> Value {
 		let var = Value::new_int_set_var(self.next_id.fetch_add(1, Ordering::Relaxed), domain);
-		self.items.push(Item::Variable(var.downgrade()));
+		self.declarations.push(var.downgrade());
 		if is_defined {
 			let _ = self
 				.pending
@@ -146,7 +138,14 @@ impl NanoZinc {
 		if let Some(pending) = self.pending.last_mut() {
 			pending.constraints.push(constraint);
 		} else {
-			self.items.push(Item::Constraint(constraint));
+			let record = DefiningConstraint::new(&constraint, &FxHashSet::default());
+			self.root
+				.live_group()
+				.state
+				.lock()
+				.unwrap()
+				.constraints
+				.push(record);
 		}
 	}
 
@@ -164,47 +163,25 @@ impl NanoZinc {
 		}
 	}
 
-	/// Iterate over the items in the model.
-	pub fn items(&self) -> impl Iterator<Item = &Item> {
-		self.items.iter()
+	/// Registered variable declarations in creation order, including expired entries.
+	pub fn declarations(&self) -> &[WeakValue] {
+		&self.declarations
 	}
 
-	/// Iterate over the items in the model mutably.
-	pub fn items_mut(&mut self) -> impl Iterator<Item = &mut Item> {
-		self.items.iter_mut()
+	/// Snapshot the constraints owned by the root group in occurrence order.
+	pub fn root_constraints(&self) -> Vec<Constraint> {
+		self.root.constraints().collect()
 	}
 
-	/// Get the top-level delayed constraints (excluding shared definitions).
-	pub fn delayed_constraints(&self) -> impl Iterator<Item = &Constraint> {
-		self.items.iter().filter_map(|item| match item {
-			Item::Constraint(constraint) if constraint.is_delayed => Some(constraint),
-			_ => None,
-		})
-	}
-
-	/// Get mutable references to top-level delayed constraints only.
-	pub fn delayed_constraints_mut(&mut self) -> impl Iterator<Item = &mut Constraint> {
-		self.items.iter_mut().filter_map(|item| match item {
-			Item::Constraint(constraint) if constraint.is_delayed => Some(constraint),
-			_ => None,
-		})
-	}
-
-	/// Remove and return top-level delayed constraints only.
-	pub fn take_delayed_constraints(&mut self) -> Vec<Constraint> {
-		let mut delayed = Vec::new();
-		self.items.retain(|item| match item {
-			Item::Variable(_) => true,
-			Item::Constraint(constraint) => {
-				if constraint.is_delayed {
-					delayed.push(constraint.clone());
-					false
-				} else {
-					true
-				}
-			}
-		});
-		delayed
+	/// Number of constraint occurrences owned by the root group.
+	pub fn root_constraint_count(&self) -> usize {
+		self.root
+			.live_group()
+			.state
+			.lock()
+			.unwrap()
+			.constraints
+			.len()
 	}
 
 	/// Snapshot all reachable delayed calls, including shared definitions.
@@ -247,42 +224,20 @@ impl NanoZinc {
 		let mut completed = 0;
 		for (owner, selected) in decisions {
 			completed += selected.len();
-			if let Some(group) = owner.group {
-				let mut state = group.constraints.as_ref().unwrap().state.lock().unwrap();
-				for index in selected {
-					state.constraints[index].is_delayed = false;
-				}
-			} else {
-				for index in selected {
-					let Item::Constraint(call) = &mut self.items[owner.indices[index]] else {
-						unreachable!()
-					};
-					call.is_delayed = false;
-				}
+			let mut state = owner.group.live_group().state.lock().unwrap();
+			for index in selected {
+				state.constraints[index].is_delayed = false;
 			}
 		}
 		completed
 	}
 
 	pub(crate) fn delayed_owners(&self) -> Vec<DelayedOwner> {
-		let mut owners = Vec::new();
-		let mut top = DelayedOwner {
-			group: None,
-			constraints: Vec::new(),
-			indices: Vec::new(),
-			outputs: FxHashSet::default(),
-		};
-		let mut todo = Vec::new();
-		for (index, item) in self.items.iter().enumerate() {
-			match item {
-				Item::Variable(weak) => todo.extend(weak.upgrade()),
-				Item::Constraint(c) => {
-					todo.extend(c.arguments.iter().chain(&c.annotations).cloned());
-					top.constraints.push(c.clone());
-					top.indices.push(index);
-				}
-			}
-		}
+		let mut todo = self
+			.declarations
+			.iter()
+			.filter_map(WeakValue::upgrade)
+			.collect::<Vec<_>>();
 		todo.extend(self.solve.annotations().iter().cloned());
 		match &self.solve {
 			Solve::Satisfy { .. } => {}
@@ -290,9 +245,10 @@ impl NanoZinc {
 				todo.push(objective.clone())
 			}
 		}
-		owners.push(top);
+		let mut owners = vec![DelayedOwner::new(self.root.clone(), &mut todo)];
 		let mut variables = FxHashSet::default();
 		let mut groups = FxHashSet::default();
+		let _ = groups.insert(Arc::as_ptr(self.root.live_group()));
 		while let Some(value) = todo.pop() {
 			let id = match value.deref() {
 				DataView::BoolVar(v) => Some(v.ident()),
@@ -318,22 +274,11 @@ impl NanoZinc {
 			let Some(group) = value.defining_constraints() else {
 				continue;
 			};
-			let ptr = Arc::as_ptr(group.constraints.as_ref().unwrap());
+			let ptr = Arc::as_ptr(group.live_group());
 			if !groups.insert(ptr) {
 				continue;
 			}
-			let outputs: FxHashSet<_> = group.outputs().into_iter().collect();
-			let constraints: Vec<_> = group.constraints().collect();
-			todo.extend(outputs.iter().cloned());
-			for c in &constraints {
-				todo.extend(c.arguments.iter().chain(&c.annotations).cloned());
-			}
-			owners.push(DelayedOwner {
-				group: Some(group),
-				constraints,
-				indices: Vec::new(),
-				outputs,
-			});
+			owners.push(DelayedOwner::new(group, &mut todo));
 		}
 		owners.retain(|owner| owner.constraints.iter().any(|c| c.is_delayed));
 		owners
@@ -357,27 +302,17 @@ impl NanoZinc {
 		!self.pending.is_empty()
 	}
 
+	pub(crate) fn is_root_owner(&self, owner: &DelayedOwner) -> bool {
+		self.root.same_group(&owner.group)
+	}
+
 	pub(crate) fn commit_delayed_owner(
 		&mut self,
 		owner: DelayedOwner,
-		replacements: Vec<Vec<Constraint>>,
-		outputs: FxHashSet<Value>,
+		replacements: &[Constraint],
+		outputs: &FxHashSet<Value>,
 	) {
-		if let Some(group) = owner.group {
-			group.replace(
-				&outputs,
-				&replacements.into_iter().flatten().collect::<Vec<_>>(),
-			);
-		} else {
-			// New variable declarations were appended during evaluation; old item
-			// indices remain valid when constraint replacements run in reverse.
-			for (index, constraints) in owner.indices.into_iter().zip(replacements).rev() {
-				let _ = self
-					.items
-					.splice(index..=index, constraints.into_iter().map(Item::Constraint))
-					.collect::<Vec<_>>();
-			}
-		}
+		owner.group.replace(outputs, replacements);
 	}
 
 	/// Get the solve item
@@ -402,152 +337,110 @@ impl NanoZinc {
 		let mut constraints = String::new();
 		let mut seen_groups = FxHashMap::default();
 		let mut held_groups = Vec::new();
-		for item in self.items() {
-			match item {
-				Item::Variable(var) => {
-					let Some(value) = var.upgrade() else {
-						continue;
-					};
-
-					let defining_constraints = match value.deref() {
-						DataView::BoolVar(v) => {
-							write!(
-								&mut s,
-								"var {}: _X_INTRODUCED_{}{};",
-								v.domain()
-									.map(|b| format!("{:?}", b))
-									.unwrap_or_else(|| "bool".to_owned()),
-								v.ident(),
-								if v.in_solution() {
-									" :: output_var"
-								} else {
-									""
-								}
-							)
-							.unwrap();
-							v.defining_constraints().clone()
+		for value in self.declarations.iter().filter_map(WeakValue::upgrade) {
+			let defining_constraints = match value.deref() {
+				DataView::BoolVar(v) => {
+					write!(
+						&mut s,
+						"var {}: _X_INTRODUCED_{}{};",
+						v.domain()
+							.map(|b| format!("{:?}", b))
+							.unwrap_or_else(|| "bool".to_owned()),
+						v.ident(),
+						if v.in_solution() {
+							" :: output_var"
+						} else {
+							""
 						}
-						DataView::IntVar(v) => {
-							write!(
-								&mut s,
-								"var {}: _X_INTRODUCED_{}{};",
-								v.domain()
-									.map(|d| format!("{}", d.as_int_set()))
-									.unwrap_or_else(|| "int".to_owned()),
-								v.ident(),
-								if v.in_solution() {
-									" :: output_var"
-								} else {
-									""
-								}
-							)
-							.unwrap();
-							v.defining_constraints().clone()
-						}
-						DataView::FloatVar(v) => {
-							write!(
-								&mut s,
-								"var {}: _X_INTRODUCED_{}{};",
-								v.domain()
-									.map(|d| format!("{}", d.as_float_set()))
-									.unwrap_or_else(|| "float".to_owned()),
-								v.ident(),
-								if v.in_solution() {
-									" :: output_var"
-								} else {
-									""
-								}
-							)
-							.unwrap();
-							v.defining_constraints().clone()
-						}
-						DataView::IntSetVar(v) => {
-							write!(
-								&mut s,
-								"var set of {}: _X_INTRODUCED_{}{};",
-								v.domain()
-									.map(|d| format!("{}", d.as_int_set()))
-									.unwrap_or_else(|| "int".to_owned()),
-								v.ident(),
-								if v.in_solution() {
-									" :: output_var"
-								} else {
-									""
-								}
-							)
-							.unwrap();
-							v.defining_constraints().clone()
-						}
-						_ => unreachable!(),
-					};
-
-					let Some(group) = defining_constraints.constraints.as_ref() else {
-						writeln!(&mut s).unwrap();
-						continue;
-					};
-					let group_ptr = Arc::as_ptr(group);
-					let (group_id, is_new) = match seen_groups.get(&group_ptr) {
-						Some(&id) => (id, false),
-						None => {
-							let id = seen_groups.len() + 1;
-							let _ = seen_groups.insert(group_ptr, id);
-							(id, true)
-						}
-					};
-					writeln!(&mut s, " % defined by group {group_id}").unwrap();
-					if !is_new {
-						continue;
-					}
-					if !constraints.is_empty() {
-						writeln!(&mut constraints).unwrap();
-					}
-					writeln!(&mut constraints, "% defining group {group_id}").unwrap();
-					for constraint in defining_constraints.constraints() {
-						writeln!(
-							&mut constraints,
-							"constraint {}({}){};",
-							program.strings[program.functions[constraint.function].name],
-							self.print_arguments(
-								program,
-								&constraint.arguments,
-								&program.functions[constraint.function].boolean_parameters
-							),
-							constraint
-								.annotations
-								.iter()
-								.map(|ann| format!(
-									" :: {}",
-									self.print_value(program, ann.clone())
-								))
-								.collect::<Vec<_>>()
-								.join("")
-						)
-						.unwrap();
-					}
-					held_groups.push(defining_constraints);
-				}
-				Item::Constraint(constraint) => {
-					if !constraints.is_empty() {
-						writeln!(&mut constraints).unwrap();
-					}
-					writeln!(
-						&mut constraints,
-						"constraint {}({}){};",
-						program.strings[program.functions[constraint.function].name],
-						self.print_arguments(
-							program,
-							&constraint.arguments,
-							&program.functions[constraint.function].boolean_parameters
-						),
-						constraint
-							.annotations
-							.iter()
-							.map(|ann| format!(" :: {}", self.print_value(program, ann.clone())))
-							.collect::<String>()
 					)
 					.unwrap();
+					v.defining_constraints().clone()
 				}
+				DataView::IntVar(v) => {
+					write!(
+						&mut s,
+						"var {}: _X_INTRODUCED_{}{};",
+						v.domain()
+							.map(|d| format!("{}", d.as_int_set()))
+							.unwrap_or_else(|| "int".to_owned()),
+						v.ident(),
+						if v.in_solution() {
+							" :: output_var"
+						} else {
+							""
+						}
+					)
+					.unwrap();
+					v.defining_constraints().clone()
+				}
+				DataView::FloatVar(v) => {
+					write!(
+						&mut s,
+						"var {}: _X_INTRODUCED_{}{};",
+						v.domain()
+							.map(|d| format!("{}", d.as_float_set()))
+							.unwrap_or_else(|| "float".to_owned()),
+						v.ident(),
+						if v.in_solution() {
+							" :: output_var"
+						} else {
+							""
+						}
+					)
+					.unwrap();
+					v.defining_constraints().clone()
+				}
+				DataView::IntSetVar(v) => {
+					write!(
+						&mut s,
+						"var set of {}: _X_INTRODUCED_{}{};",
+						v.domain()
+							.map(|d| format!("{}", d.as_int_set()))
+							.unwrap_or_else(|| "int".to_owned()),
+						v.ident(),
+						if v.in_solution() {
+							" :: output_var"
+						} else {
+							""
+						}
+					)
+					.unwrap();
+					v.defining_constraints().clone()
+				}
+				_ => unreachable!(),
+			};
+
+			let Some(group) = defining_constraints.constraints.as_ref() else {
+				writeln!(&mut s).unwrap();
+				continue;
+			};
+			let group_ptr = Arc::as_ptr(group);
+			let (group_id, is_new) = match seen_groups.get(&group_ptr) {
+				Some(&id) => (id, false),
+				None => {
+					let id = seen_groups.len() + 1;
+					let _ = seen_groups.insert(group_ptr, id);
+					(id, true)
+				}
+			};
+			writeln!(&mut s, " % defined by group {group_id}").unwrap();
+			if !is_new {
+				continue;
 			}
+			if !constraints.is_empty() {
+				writeln!(&mut constraints).unwrap();
+			}
+			writeln!(&mut constraints, "% defining group {group_id}").unwrap();
+			for constraint in defining_constraints.constraints() {
+				self.print_constraint(program, &constraint, &mut constraints);
+			}
+			held_groups.push(defining_constraints);
+		}
+		for constraint in self.root.constraints() {
+			if !constraints.is_empty() {
+				writeln!(&mut constraints).unwrap();
+			}
+			self.print_constraint(program, &constraint, &mut constraints);
 		}
 		if !constraints.is_empty() {
 			writeln!(&mut s).unwrap();
@@ -577,6 +470,27 @@ impl NanoZinc {
 		.unwrap();
 
 		s
+	}
+
+	fn print_constraint(
+		&self,
+		program: &shackle_ir::Program,
+		constraint: &Constraint,
+		result: &mut String,
+	) {
+		let function = &program.functions[constraint.function];
+		writeln!(
+			result,
+			"constraint {}({}){};",
+			program.strings[function.name],
+			self.print_arguments(program, &constraint.arguments, &function.boolean_parameters),
+			constraint
+				.annotations
+				.iter()
+				.map(|ann| format!(" :: {}", self.print_value(program, ann.clone())))
+				.collect::<String>()
+		)
+		.unwrap();
 	}
 
 	fn print_arguments(
@@ -660,15 +574,6 @@ impl NanoZinc {
 	}
 }
 
-/// A NanoZinc item, which can be either a variable or a constraint.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Item {
-	/// A variable
-	Variable(WeakValue),
-	/// A top-level constraint
-	Constraint(Constraint),
-}
-
 /// A constraint
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Constraint<T = Value> {
@@ -682,7 +587,7 @@ pub struct Constraint<T = Value> {
 	pub is_delayed: bool,
 }
 
-/// A constraint which defines a variable (or variables)
+/// A constraint stored by an owner group.
 #[derive(Debug, Clone, PartialEq)]
 struct DefiningConstraint {
 	function: shackle_ir::FunctionId,
@@ -693,24 +598,24 @@ struct DefiningConstraint {
 
 impl DefiningConstraint {
 	fn new(c: &Constraint, outputs: &FxHashSet<Value>) -> Self {
+		let encode = |value: &Value| {
+			if outputs.is_empty() {
+				// The root can preserve the entire value, including array dimensions.
+				DefiningConstraintArgument::Input(value.clone())
+			} else {
+				DefiningConstraintArgument::new(value, outputs)
+			}
+		};
 		Self {
 			function: c.function,
-			arguments: c
-				.arguments
-				.iter()
-				.map(|v| DefiningConstraintArgument::new(v, outputs))
-				.collect(),
-			annotations: c
-				.annotations
-				.iter()
-				.map(|v| DefiningConstraintArgument::new(v, outputs))
-				.collect(),
+			arguments: c.arguments.iter().map(encode).collect(),
+			annotations: c.annotations.iter().map(encode).collect(),
 			is_delayed: c.is_delayed,
 		}
 	}
 }
 
-/// The constraints shared by a set of defined variables.
+/// Storage shared by the root and ordinary definition groups.
 pub(crate) struct DefinitionGroup {
 	state: Mutex<DefinitionState>,
 }
@@ -720,6 +625,8 @@ struct DefinitionState {
 	constraints: Vec<DefiningConstraint>,
 	// Membership survives removal of the last argument mentioning an output.
 	outputs: Vec<WeakValue>,
+	// External variables whose domains represent constraints removed from this group.
+	retained_inputs: Vec<Value>,
 }
 
 impl std::fmt::Debug for DefinitionGroup {
@@ -851,6 +758,7 @@ impl DefiningConstraints {
 						.map(|c| DefiningConstraint::new(c, outputs))
 						.collect(),
 					outputs: outputs.iter().map(Value::downgrade).collect(),
+					retained_inputs: Vec::new(),
 				}),
 			})),
 			weak: None,
@@ -864,7 +772,16 @@ impl DefiningConstraints {
 			.unwrap_or_default()
 	}
 
-	fn outputs(&self) -> Vec<Value> {
+	fn live_group(&self) -> &Arc<DefinitionGroup> {
+		self.constraints
+			.as_ref()
+			.expect("expected a live owner group")
+	}
+
+	/// Materialise all member variables, including dormant outputs.
+	///
+	/// Release variable guards before calling this method.
+	pub fn outputs(&self) -> Vec<Value> {
 		let outputs = self
 			.constraints
 			.as_ref()
@@ -876,17 +793,51 @@ impl DefiningConstraints {
 			.collect()
 	}
 
-	fn replace(&self, outputs: &FxHashSet<Value>, constraints: &[Constraint]) {
-		let next = DefinitionState {
-			constraints: constraints
+	/// Snapshot the external inputs retained for their domains.
+	pub fn retained_inputs(&self) -> Vec<Value> {
+		self.constraints
+			.as_ref()
+			.map(|group| group.state.lock().unwrap().retained_inputs.clone())
+			.unwrap_or_default()
+	}
+
+	fn retain_domain(&self, variable: &Value) {
+		let weak = variable.downgrade();
+		let mut state = self.live_group().state.lock().unwrap();
+		if !state.outputs.contains(&weak)
+			&& !state
+				.retained_inputs
 				.iter()
-				.map(|c| DefiningConstraint::new(c, outputs))
-				.collect(),
-			outputs: outputs.iter().map(Value::downgrade).collect(),
+				.any(|input| input.same_identity(variable))
+		{
+			state.retained_inputs.push(variable.clone());
+		}
+	}
+
+	fn release_domain(&self, variable: &Value) -> bool {
+		let removed = {
+			let mut state = self.live_group().state.lock().unwrap();
+			state
+				.retained_inputs
+				.iter()
+				.position(|input| input.same_identity(variable))
+				.map(|index| state.retained_inputs.remove(index))
 		};
+		removed.is_some()
+	}
+
+	fn replace(&self, outputs: &FxHashSet<Value>, constraints: &[Constraint]) {
+		let records = constraints
+			.iter()
+			.map(|c| DefiningConstraint::new(c, outputs))
+			.collect();
+		let members = outputs.iter().map(Value::downgrade).collect();
 		let old = {
-			let mut state = self.constraints.as_ref().unwrap().state.lock().unwrap();
-			std::mem::replace(&mut *state, next)
+			let mut state = self.live_group().state.lock().unwrap();
+			(
+				std::mem::replace(&mut state.constraints, records),
+				std::mem::replace(&mut state.outputs, members),
+			)
 		};
 		for output in outputs {
 			output.install_definitions(self);
@@ -1032,10 +983,32 @@ pub(crate) struct PendingNanoZinc {
 
 /// A retained snapshot of one owner for one delayed-evaluation round.
 pub(crate) struct DelayedOwner {
-	pub(crate) group: Option<DefiningConstraints>,
+	group: DefiningConstraints,
 	pub(crate) constraints: Vec<Constraint>,
-	indices: Vec<usize>,
 	pub(crate) outputs: FxHashSet<Value>,
+}
+
+impl DelayedOwner {
+	fn new(group: DefiningConstraints, todo: &mut Vec<Value>) -> Self {
+		let outputs = group.outputs();
+		let constraints: Vec<_> = group.constraints().collect();
+		todo.extend(outputs.iter().cloned());
+		todo.extend(group.retained_inputs());
+		for constraint in &constraints {
+			todo.extend(
+				constraint
+					.arguments
+					.iter()
+					.chain(&constraint.annotations)
+					.cloned(),
+			);
+		}
+		Self {
+			group,
+			constraints,
+			outputs: outputs.into_iter().collect(),
+		}
+	}
 }
 
 impl PendingNanoZinc {
@@ -1090,13 +1063,7 @@ mod tests {
 		assert!(!calls[0].is_delayed);
 		assert!(calls[1].is_delayed);
 		assert_eq!(model.delayed_constraints_snapshot().len(), 1);
-		assert_eq!(
-			model
-				.items()
-				.filter(|item| matches!(item, Item::Constraint(_)))
-				.count(),
-			3
-		);
+		assert_eq!(model.root_constraint_count(), 3);
 		assert_eq!(
 			model.complete_delayed_constraints(|call| call.function == native),
 			0
@@ -1247,7 +1214,7 @@ mod tests {
 		let function = shackle_ir::FunctionId::new(1);
 		model.add_constraint(function, values.iter().cloned(), [], false);
 		model.pop_pending();
-		assert!(model.items().all(|item| matches!(item, Item::Variable(_))));
+		assert!(model.root_constraints().is_empty());
 		let handles: Vec<_> = values
 			.iter()
 			.map(|value| value.defining_constraints().unwrap())
@@ -1340,6 +1307,85 @@ mod tests {
 		assert!(!model.release_domain(&value));
 		drop(value);
 		assert!(weak.upgrade().is_none());
+	}
+
+	#[test]
+	fn root_replacement_preserves_values_and_retained_domains() {
+		let mut model = NanoZinc::default();
+		let root = model.root.clone();
+		let function = shackle_ir::FunctionId::new(1);
+		let variable = model.add_var_bool(false);
+		let weak = variable.downgrade();
+		let sequence = (1..=4)
+			.map(Value::from)
+			.collect::<Value>()
+			.with_dim([(0, 1), (3, 4)]);
+		let discrete_set = Value::new_discrete_set([Value::from("element")]);
+		let annotation = Value::new_annotation(
+			shackle_ir::AnnotationId::new(1),
+			[sequence.clone(), variable.clone()],
+		);
+		model.add_constraint(
+			function,
+			[sequence.clone(), discrete_set.clone()],
+			[annotation.clone()],
+			true,
+		);
+		model.retain_domain(&variable);
+		drop(variable);
+
+		let owner = model.delayed_owners().pop().unwrap();
+		assert!(model.is_root_owner(&owner));
+		let mut replacement = owner.constraints[0].clone();
+		replacement.is_delayed = false;
+		model.commit_delayed_owner(owner, &[replacement], &FxHashSet::default());
+
+		assert!(model.root.same_group(&root));
+		assert!(root.outputs().is_empty());
+		drop(root);
+		let constraints = model.root_constraints();
+		assert_eq!(constraints.len(), 1);
+		assert!(!constraints[0].is_delayed);
+		assert!(constraints[0].arguments[0].same_identity(&sequence));
+		assert!(constraints[0].arguments[1].same_identity(&discrete_set));
+		assert!(constraints[0].annotations[0].same_identity(&annotation));
+		drop((constraints, annotation));
+		// Remove the remaining constraint to isolate the retained domain.
+		model.root.replace(&FxHashSet::default(), &[]);
+		assert!(weak.upgrade().is_some());
+		drop(model);
+		assert!(!weak.is_alive());
+	}
+
+	#[test]
+	fn definition_replacement_keeps_only_external_domain_references() {
+		let mut model = NanoZinc::default();
+		let function = shackle_ir::FunctionId::new(1);
+		model.push_pending();
+		let input = model.add_var_bool(true);
+		let sibling = model.add_var_bool(true);
+		model.pop_pending();
+		model.push_pending();
+		let output = model.add_var_bool(true);
+		model.add_constraint(function, [output.clone(), input.clone()], [], false);
+		model.pop_pending();
+		let group = output.defining_constraints().unwrap();
+		let weak_input = input.downgrade();
+		let weak_sibling = sibling.downgrade();
+		let weak_output = output.downgrade();
+
+		group.retain_domain(&input);
+		group.retain_domain(&input);
+		group.retain_domain(&output);
+		group.replace(&[output.clone()].into_iter().collect(), &[]);
+		assert_eq!(group.retained_inputs(), [input.clone()]);
+		drop((input, sibling));
+		assert!(weak_input.upgrade().is_some());
+		assert!(weak_sibling.upgrade().is_some());
+		drop((output, group));
+		assert!(!weak_input.is_alive());
+		assert!(!weak_sibling.is_alive());
+		assert!(!weak_output.is_alive());
 	}
 
 	#[test]

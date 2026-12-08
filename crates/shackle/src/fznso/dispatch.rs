@@ -203,7 +203,7 @@ mod tests {
 		caps.constraints.push(("bool_to_int".into(), vec![VB, VI]));
 		assert!(signature(&caps, &ir, &call).is_some());
 		assert_eq!(
-			nano.items().count(),
+			nano.declarations().len(),
 			1,
 			"probing must not allocate channels"
 		);

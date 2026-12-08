@@ -6,8 +6,7 @@ use shackle_hir::{
 };
 
 use crate::{
-	DataView, Interpreter, InterpreterState, RuntimeErrorKind, Value,
-	nanozinc::{Constraint, Item},
+	DataView, Interpreter, InterpreterState, RuntimeErrorKind, Value, nanozinc::Constraint,
 };
 
 fn program(source: &str) -> shackle_ir::Program {
@@ -38,11 +37,9 @@ fn names(
 
 fn variables(i: &Interpreter<'_>) -> Vec<Value> {
 	i.nanozinc()
-		.items()
-		.filter_map(|item| match item {
-			Item::Variable(v) => v.upgrade(),
-			_ => None,
-		})
+		.declarations()
+		.iter()
+		.filter_map(|variable| variable.upgrade())
 		.collect()
 }
 
@@ -80,11 +77,7 @@ fn rounds_include_definitions_and_preserve_shared_identity() {
 	let printed = i.nanozinc_mut().print(&ir);
 	i.evaluate_delayed_constraints().unwrap();
 	assert_eq!(i.nanozinc_mut().print(&ir), printed);
-	assert!(
-		i.nanozinc()
-			.items()
-			.all(|item| !matches!(item, Item::Constraint(_)))
-	);
+	assert!(i.nanozinc().root_constraints().is_empty());
 }
 
 #[test]
@@ -102,22 +95,74 @@ fn top_level_replacements_preserve_order_and_duplicate_occurrences() {
 	let mut i = Interpreter::new(&ir);
 	i.run().unwrap();
 	i.evaluate_delayed_constraints().unwrap();
-	let top = || {
-		i.nanozinc()
-			.items()
-			.filter_map(|item| match item {
-				Item::Constraint(c) => Some(c.clone()),
-				_ => None,
-			})
-			.collect::<Vec<_>>()
-	};
-	assert_eq!(names(&ir, top()), ["before", "later", "later", "after"]);
+	assert_eq!(
+		names(&ir, i.nanozinc().root_constraints()),
+		["before", "later", "later", "after"]
+	);
 	i.evaluate_delayed_constraints().unwrap();
-	let top = i.nanozinc().items().filter_map(|item| match item {
-		Item::Constraint(c) => Some(c.clone()),
-		_ => None,
+	assert_eq!(
+		names(&ir, i.nanozinc().root_constraints()),
+		["before", "leaf", "leaf", "after"]
+	);
+}
+
+#[test]
+fn captured_outputs_follow_the_destination_groups_ownership() {
+	let mut ir = program(
+		r#"
+		predicate use_aux(var bool: x, var bool: y);
+		predicate expand(var bool: x) :: mzn_delayed = let {
+			var bool: y; constraint use_aux(x, y);
+		} in true;
+		function var bool: make() :: promise_total = let {
+			var bool: x; constraint expand(x);
+		} in x;
+		var bool: root :: output;
+		var bool: defined :: output = make();
+		constraint expand(root);
+	"#,
+	);
+	// Exercise captures whose direct emissions contain a defined variable.
+	let (_, expand) = ir
+		.functions
+		.iter_mut()
+		.find(|(_, f)| ir.strings[f.name] == "expand_root")
+		.unwrap();
+	let (_, fresh) = expand
+		.body
+		.iter_mut()
+		.find(|(_, instruction)| {
+			matches!(
+				instruction,
+				shackle_ir::Instruction::Assign {
+					expression: shackle_ir::Expression::FreshVariable(_),
+					..
+				}
+			)
+		})
+		.unwrap();
+	let shackle_ir::Instruction::Assign { expression, .. } = fresh else {
+		unreachable!()
+	};
+	*expression = shackle_ir::Expression::FreshVariable(shackle_ir::FreshVariable::VarBool {
+		is_defined: true,
 	});
-	assert_eq!(names(&ir, top), ["before", "leaf", "leaf", "after"]);
+
+	let mut i = Interpreter::new(&ir);
+	i.run().unwrap();
+	let group = variables(&i)
+		.iter()
+		.find_map(Value::defining_constraints)
+		.unwrap();
+	assert_eq!(i.nanozinc().declarations().len(), 2);
+	i.evaluate_delayed_constraints().unwrap();
+
+	assert!(i.nanozinc().root_constraints().is_empty());
+	assert!(i.nanozinc().declarations()[2].upgrade().is_none());
+	let auxiliary = i.nanozinc().declarations()[3].upgrade().unwrap();
+	assert!(group.same_group(&auxiliary.defining_constraints().unwrap()));
+	assert_eq!(names(&ir, group.constraints()), ["use_aux"]);
+	assert_eq!(group.outputs().len(), 2);
 }
 
 #[test]
@@ -155,14 +200,7 @@ fn annotations_are_forwarded_by_the_body() {
 	let mut i = Interpreter::new(&ir);
 	i.run().unwrap();
 	i.evaluate_delayed_constraints().unwrap();
-	let constraints: Vec<_> = i
-		.nanozinc()
-		.items()
-		.filter_map(|item| match item {
-			Item::Constraint(c) => Some(c),
-			_ => None,
-		})
-		.collect();
+	let constraints = i.nanozinc().root_constraints();
 	assert_eq!(constraints.len(), 2);
 	assert_eq!(constraints[0].annotations.len(), 1);
 	let DataView::Annotation(a) = constraints[0].annotations[0].deref() else {
@@ -228,14 +266,18 @@ fn removed_definition_retains_dormant_output_until_group_dies() {
 	"#,
 	);
 	let mut i = Interpreter::new(&ir);
-	i.run().unwrap();
-	let call = i.nanozinc_mut().take_delayed_constraints().remove(0);
+	let function = ir
+		.functions
+		.iter()
+		.find(|(_, f)| ir.strings[f.name] == "vanish_root")
+		.unwrap()
+		.0;
 	i.nanozinc_mut().push_pending();
 	let a = i.nanozinc_mut().add_var_bool(true);
 	let b = i.nanozinc_mut().add_var_bool(true);
 	let weak = b.downgrade();
 	i.nanozinc_mut()
-		.add_constraint(call.function, [a.clone(), b.clone()], [], true);
+		.add_constraint(function, [a.clone(), b.clone()], [], true);
 	i.nanozinc_mut().pop_pending();
 	let group = a.defining_constraints().unwrap();
 	drop(b);
@@ -277,12 +319,15 @@ fn decomposition_errors_abort_and_discard_pending_scopes() {
 fn bodyless_delayed_call_is_an_error() {
 	let ir = program("predicate leaf(var bool: x); var bool: x :: output; constraint leaf(x);");
 	let mut i = Interpreter::new(&ir);
-	i.run().unwrap();
-	for item in i.nanozinc_mut().items_mut() {
-		if let Item::Constraint(c) = item {
-			c.is_delayed = true;
-		}
-	}
+	let function = ir
+		.functions
+		.iter()
+		.find(|(_, f)| ir.strings[f.name] == "leaf")
+		.unwrap()
+		.0;
+	let variable = i.nanozinc_mut().add_var_bool(false);
+	i.nanozinc_mut()
+		.add_constraint(function, [variable], [], true);
 	assert!(matches!(
 		i.evaluate_delayed_constraints().unwrap_err().kind,
 		RuntimeErrorKind::DelayedCall(_)

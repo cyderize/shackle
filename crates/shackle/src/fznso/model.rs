@@ -41,17 +41,13 @@ impl Adapter {
 			ids: FxHashMap::default(),
 			proxies: FxHashMap::default(),
 		};
-		let mut groups = Vec::<DefiningConstraints>::new();
+		let mut groups = Vec::new();
 		let mut constraints = Vec::new();
 		// Discover and retain all decisions before conversion can add proxies.
 		for weak in nanozinc.declarations() {
 			if let Some(value) = weak.upgrade() {
-				adapter.discover(&value, &mut groups, &mut constraints)?;
+				adapter.discover(&value, false, &mut groups, &mut constraints)?;
 			}
-		}
-		for constraint in nanozinc.root_constraints() {
-			adapter.discover_constraint(&constraint, &mut groups, &mut constraints)?;
-			constraints.push(constraint);
 		}
 		let objective = match nanozinc.solve() {
 			Solve::Satisfy { .. } => None,
@@ -67,10 +63,10 @@ impl Adapter {
 			)),
 		};
 		for annotation in nanozinc.solve().annotations() {
-			adapter.discover(annotation, &mut groups, &mut constraints)?;
+			adapter.discover(annotation, true, &mut groups, &mut constraints)?;
 		}
 		if let Some((_, _, value)) = objective {
-			adapter.discover(value, &mut groups, &mut constraints)?;
+			adapter.discover(value, true, &mut groups, &mut constraints)?;
 		}
 		for constraint in constraints {
 			adapter.post_constraint(&constraint, ir, caps)?;
@@ -193,7 +189,7 @@ impl Adapter {
 		constraints: &mut Vec<Constraint>,
 	) -> Result<()> {
 		for value in constraint.arguments.iter().chain(&constraint.annotations) {
-			self.discover(value, groups, constraints)?;
+			self.discover(value, true, groups, constraints)?;
 		}
 		Ok(())
 	}
@@ -201,6 +197,7 @@ impl Adapter {
 	fn discover(
 		&mut self,
 		value: &Value,
+		referenced: bool,
 		groups: &mut Vec<DefiningConstraints>,
 		constraints: &mut Vec<Constraint>,
 	) -> Result<()> {
@@ -216,6 +213,7 @@ impl Adapter {
 					VB,
 					v.domain().map_or(OwnedValue::None, OwnedValue::Bool),
 					v.in_solution(),
+					v.is_fixed(),
 				))
 			}
 			DataView::IntVar(v) => {
@@ -224,7 +222,12 @@ impl Adapter {
 				if self.ids.contains_key(&v.ident()) {
 					return Ok(());
 				}
-				Some((v.ident(), VI, int_domain(v.domain())?, v.in_solution()))
+				let domain = v.domain();
+				let fixed = domain.as_ref().is_some_and(|domain| {
+					let domain = domain.as_int_set();
+					domain.lower_bound().is_finite() && domain.lower_bound() == domain.upper_bound()
+				});
+				Some((v.ident(), VI, int_domain(domain)?, v.in_solution(), fixed))
 			}
 			DataView::FloatVar(v) => {
 				if self.ids.contains_key(&v.ident()) {
@@ -248,47 +251,53 @@ impl Adapter {
 							.collect(),
 					)
 				});
-				Some((v.ident(), VF, domain, v.in_solution()))
+				Some((v.ident(), VF, domain, v.in_solution(), v.is_fixed()))
 			}
 			DataView::IntSetVar(v) => {
 				if self.ids.contains_key(&v.ident()) {
 					return Ok(());
 				}
 				// The domain is the upper bound on set membership.
-				Some((v.ident(), VS, int_domain(v.domain())?, v.in_solution()))
+				let domain = v.domain();
+				let fixed = fixed_set(domain.as_ref(), v.card().as_ref());
+				Some((v.ident(), VS, int_domain(domain)?, v.in_solution(), fixed))
 			}
 			DataView::Seq(seq) => {
 				for member in seq.iter() {
-					self.discover(member, groups, constraints)?;
+					self.discover(member, referenced, groups, constraints)?;
 				}
 				None
 			}
 			DataView::Annotation(annotation) => {
 				for member in annotation.arguments {
-					self.discover(member, groups, constraints)?;
+					self.discover(member, referenced, groups, constraints)?;
 				}
 				None
 			}
 			_ => None,
 		};
-		let Some((id, ty, domain, in_solution)) = descriptor else {
+		let Some((id, ty, domain, in_solution, fixed)) = descriptor else {
 			return Ok(());
 		};
-		let index = self.model.add_decision(
-			ty,
-			domain,
-			Some(format!("_X_INTRODUCED_{id}")),
-			false,
-			in_solution,
-			vec![],
-		);
-		self.ids.insert(id, index);
-		if in_solution {
-			self.solution_variables.push(SolutionVariable {
-				decision: index,
-				variable: value.clone(),
-			});
+		if referenced || in_solution || !fixed {
+			let index = self.model.add_decision(
+				ty,
+				domain,
+				Some(format!("_X_INTRODUCED_{id}")),
+				false,
+				in_solution,
+				vec![],
+			);
+			self.ids.insert(id, index);
+			if in_solution {
+				self.solution_variables.push(SolutionVariable {
+					decision: index,
+					variable: value.clone(),
+				});
+			}
 		}
+		// A fixed variable can still own constraints. Follow its group even if
+		// it has no decision, and allocate one later if a reference is found.
 		if let Some(group) = value.defining_constraints()
 			&& !groups.iter().any(|seen| seen.same_group(&group))
 		{
@@ -298,7 +307,7 @@ impl Adapter {
 				constraints.push(c);
 			}
 			for value in group.outputs().into_iter().chain(group.retained_inputs()) {
-				self.discover(&value, groups, constraints)?;
+				self.discover(&value, false, groups, constraints)?;
 			}
 		}
 		Ok(())
@@ -515,6 +524,31 @@ fn int_domain(domain: Option<Value>) -> Result<OwnedValue> {
 		return Ok(OwnedValue::None);
 	}
 	int_set(&domain)
+}
+
+fn fixed_set(domain: Option<&Value>, cardinality: Option<&Value>) -> bool {
+	let (Some(domain), Some(cardinality)) = (domain, cardinality) else {
+		return false;
+	};
+	let domain = domain.as_int_set();
+	let cardinality = cardinality.as_int_set();
+	let IntVal::Int(required) = cardinality.lower_bound() else {
+		return false;
+	};
+	if cardinality.upper_bound() != required.into() || !domain.is_finite() {
+		return false;
+	}
+	// A finite integer range can still contain more than i64::MAX elements.
+	let size: i128 = domain
+		.intervals()
+		.map(|range| {
+			let (IntVal::Int(lower), IntVal::Int(upper)) = range.into_inner() else {
+				unreachable!("the domain has finite bounds");
+			};
+			i128::from(upper) - i128::from(lower) + 1
+		})
+		.sum();
+	size == i128::from(required)
 }
 
 fn int_set(value: &Value) -> Result<OwnedValue> {
@@ -977,12 +1011,14 @@ mod tests {
 			Value::from_iter([required_bool.clone(), required_int.clone()]),
 		])
 		.mark_in_solution();
+		nano.push_root_scope();
 		nano.add_constraint(
 			ir.main_entry_point,
 			[required_bool.clone(), required_int.clone()],
 			[],
 			false,
 		);
+		nano.pop_pending();
 		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
 		assert_eq!(
 			adapter.model.decision_len(),
@@ -1024,7 +1060,9 @@ mod tests {
 			false,
 		);
 		nano.retain_domain(&x);
+		nano.push_root_scope();
 		nano.add_constraint(ir.main_entry_point, [x, 2.into()], [], false);
+		nano.pop_pending();
 		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
 		assert!(adapter.solution_variables.is_empty());
 		assert_eq!(adapter.model.decision_len(), 1);
@@ -1041,10 +1079,19 @@ mod tests {
 			constraints: vec![("int_eq".to_owned(), vec![I, I])],
 			..Default::default()
 		};
+		nano.push_root_scope();
 		nano.add_constraint(ir.main_entry_point, [2.into(), 3.into()], [], false);
+		nano.pop_pending();
 		let printed = nano.print(&ir);
-		assert_eq!(printed.trim(), "constraint int_eq(2, 3);\n\nsolve satisfy;");
+		assert_eq!(
+			printed.trim(),
+			concat!(
+				"var true: _X_INTRODUCED_0; % defined by group 1\n\n",
+				"% defining group 1\nconstraint int_eq(2, 3);\n\nsolve satisfy;"
+			)
+		);
 		let adapter = Adapter::new(&nano, &ir, &caps).unwrap();
+		adapter.validate(&caps).unwrap();
 		assert_eq!(adapter.model.decision_len(), 0);
 		assert_eq!(adapter.model.constraint_len(), 1);
 		assert_eq!(
@@ -1052,6 +1099,89 @@ mod tests {
 			"int_eq"
 		);
 		assert!(adapter.solution_variables.is_empty());
+	}
+
+	#[test]
+	fn fixed_variables_keep_decisions_only_when_needed() {
+		let mut ir = ir("int_abs");
+		let mut nano = NanoZinc::default();
+		let int_domain: Value = [IntVal::Int(2)..=IntVal::Int(2)].into_iter().collect();
+		let unused_int = nano.add_var_int(int_domain.clone(), false);
+		let unused_float = nano.add_var_float(
+			[FloatVal::from(1.0)..=1.0.into()].into_iter().collect(),
+			false,
+		);
+		let unused_set = nano.add_var_set_of_int(int_domain.clone(), false);
+		if let DataView::IntSetVar(mut var) = unused_set.deref() {
+			var.set_card([IntVal::Int(1)..=IntVal::Int(1)].into_iter().collect());
+		}
+		let in_constraint = nano.add_var_int(int_domain.clone(), false);
+		let objective = nano.add_var_int(int_domain, false);
+		let in_output = nano.add_var_bool(false);
+		let in_annotation = nano.add_var_bool(false);
+		for value in [&in_output, &in_annotation] {
+			let DataView::BoolVar(mut var) = value.deref() else {
+				unreachable!()
+			};
+			var.set_domain(false);
+		}
+		in_output.mark_in_solution();
+		let search = annotation(
+			&mut ir,
+			"backend_search",
+			vec![true],
+			vec![Value::from_iter([in_annotation.clone()])],
+		);
+		nano.set_solve(Solve::Minimize {
+			objective: objective.clone(),
+			annotations: vec![search],
+		});
+		nano.push_root_scope();
+		nano.add_constraint(
+			ir.main_entry_point,
+			[in_constraint.clone(), 2.into()],
+			[],
+			false,
+		);
+		nano.pop_pending();
+
+		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
+		assert_eq!(adapter.model.decision_len(), 4);
+		assert_eq!(adapter.model.constraint_len(), 1);
+		assert_eq!(adapter.solution_variables.len(), 2);
+		assert!(
+			adapter
+				.solution_variables
+				.iter()
+				.any(|binding| binding.variable == in_output)
+		);
+		assert!(
+			adapter
+				.solution_variables
+				.iter()
+				.any(|binding| binding.variable == objective)
+		);
+		assert!(matches!(
+			OwnedValue::from(adapter.model.constraints().next().unwrap().argument(0)),
+			OwnedValue::Decision(_)
+		));
+		assert!(matches!(
+			OwnedValue::from(adapter.model.objective().arg()),
+			OwnedValue::Decision(_)
+		));
+		let DataView::BoolVar(var) = in_annotation.deref() else {
+			unreachable!()
+		};
+		assert_eq!(
+			annotations(&adapter.model),
+			[OwnedAnnotation::new(
+				"backend_search",
+				vec![OwnedValue::List(vec![OwnedValue::Decision(
+					adapter.ids[&var.ident()]
+				)])]
+			)]
+		);
+		drop((unused_int, unused_float, unused_set));
 	}
 
 	#[test]
@@ -1111,8 +1241,10 @@ mod tests {
 		let mut nano = NanoZinc::default();
 		let b = nano.add_var_bool(false);
 		b.mark_in_solution();
+		nano.push_root_scope();
 		nano.add_constraint(ir.main_entry_point, [b.clone(), 1.into()], [], false);
 		nano.add_constraint(ir.main_entry_point, [b, 0.into()], [], false);
+		nano.pop_pending();
 		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
 		assert_eq!(adapter.solution_variables.len(), 1);
 		assert_eq!(adapter.model.decision_len(), 2);
@@ -1214,12 +1346,14 @@ mod tests {
 		let ir = ir("fzn_int_array_element");
 		let values = Value::from_iter([Value::from(4), Value::from(8)]).with_dim([(-2, -1)]);
 		let mut nano = NanoZinc::default();
+		nano.push_root_scope();
 		nano.add_constraint(
 			ir.main_entry_point,
 			[values, Value::from(-2), Value::from(-1), 8.into()],
 			[],
 			false,
 		);
+		nano.pop_pending();
 		let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
 		let c = adapter.model.constraints().next().unwrap();
 		assert_eq!(c.ident(), "int_array_element");
@@ -1242,7 +1376,9 @@ mod tests {
 		let b = nano.add_var_bool(false);
 		let ir = self::ir("bool_to_int");
 		b.mark_in_solution();
+		nano.push_root_scope();
 		nano.add_constraint(ir.main_entry_point, [b.clone(), 1.into()], [], false);
+		nano.pop_pending();
 		let mut adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
 		assert!(
 			adapter
@@ -1336,7 +1472,9 @@ mod tests {
 			if name.ends_with("_reif") {
 				args.push(false.into());
 			}
+			nano.push_root_scope();
 			nano.add_constraint(ir.main_entry_point, args, [], false);
+			nano.pop_pending();
 			let adapter = Adapter::new(&nano, &ir, &capabilities()).unwrap();
 			assert_eq!(
 				OwnedValue::from(adapter.model.decision_domain(0.into())),

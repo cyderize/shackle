@@ -6,7 +6,8 @@ use shackle_hir::{
 };
 
 use crate::{
-	DataView, Interpreter, InterpreterState, RuntimeErrorKind, Value, nanozinc::Constraint,
+	DataView, Interpreter, InterpreterState, RuntimeErrorKind, Value,
+	nanozinc::{Constraint, DefiningConstraints},
 };
 
 fn program(source: &str) -> shackle_ir::Program {
@@ -43,6 +44,14 @@ fn variables(i: &Interpreter<'_>) -> Vec<Value> {
 		.collect()
 }
 
+fn declared_group(i: &Interpreter<'_>, index: usize) -> DefiningConstraints {
+	i.nanozinc().declarations()[index]
+		.upgrade()
+		.unwrap()
+		.defining_constraints()
+		.unwrap()
+}
+
 #[test]
 fn rounds_include_definitions_and_preserve_shared_identity() {
 	let ir = program(
@@ -77,7 +86,7 @@ fn rounds_include_definitions_and_preserve_shared_identity() {
 	let printed = i.nanozinc_mut().print(&ir);
 	i.evaluate_delayed_constraints().unwrap();
 	assert_eq!(i.nanozinc_mut().print(&ir), printed);
-	assert!(i.nanozinc().root_constraints().is_empty());
+	assert_eq!(i.nanozinc().declarations().len(), vars.len());
 }
 
 #[test]
@@ -94,20 +103,97 @@ fn top_level_replacements_preserve_order_and_duplicate_occurrences() {
 	);
 	let mut i = Interpreter::new(&ir);
 	i.run().unwrap();
+	let group = declared_group(&i, 1);
 	i.evaluate_delayed_constraints().unwrap();
 	assert_eq!(
-		names(&ir, i.nanozinc().root_constraints()),
+		names(&ir, group.constraints()),
 		["before", "later", "later", "after"]
 	);
 	i.evaluate_delayed_constraints().unwrap();
 	assert_eq!(
-		names(&ir, i.nanozinc().root_constraints()),
+		names(&ir, group.constraints()),
 		["before", "leaf", "leaf", "after"]
 	);
 }
 
 #[test]
+fn outermost_calls_commit_separate_roots_for_delayed_evaluation() {
+	let ir = program(
+		r#"
+		predicate leaf(var bool: x);
+		predicate later(var bool: x) :: mzn_delayed = leaf(x);
+		predicate first(var bool: x) :: mzn_delayed = later(x);
+		constraint first(true);
+	"#,
+	);
+	let mut i = Interpreter::new(&ir);
+	i.run().unwrap();
+	let expected: Vec<_> = declared_group(&i, 0).constraints().collect();
+
+	let mut i = Interpreter::new(&ir);
+	let _ = i.eval(ir.main_entry_point, &[]).unwrap();
+	assert_eq!(
+		declared_group(&i, 0).constraints().collect::<Vec<_>>(),
+		expected
+	);
+	let _ = i.eval(ir.main_entry_point, &[]).unwrap();
+	let _ = i.eval(ir.output_entry_point, &[]).unwrap();
+	assert!(!i.nanozinc().has_pending());
+	let roots = variables(&i);
+	assert_eq!(roots.len(), 2);
+	assert!(roots.iter().all(|root| root.fix().unwrap() == true.into()));
+	let owners = i.nanozinc().delayed_owners();
+	assert_eq!(owners.len(), 2);
+	assert!(owners.iter().all(|owner| owner.constraints.len() == 1));
+	drop(owners);
+
+	i.evaluate_delayed_constraints().unwrap();
+	assert_eq!(i.nanozinc().delayed_owners().len(), 2);
+	assert_eq!(
+		names(&ir, i.nanozinc().delayed_constraints_snapshot()),
+		["later", "later"]
+	);
+	i.evaluate_delayed_constraints().unwrap();
+	assert!(i.nanozinc().delayed_constraints_snapshot().is_empty());
+	for root in roots {
+		assert_eq!(
+			names(&ir, root.defining_constraints().unwrap().constraints()),
+			["leaf"]
+		);
+	}
+}
+
+#[test]
+fn outermost_failure_preserves_committed_roots() {
+	let ir = program(
+		r#"
+		predicate leaf(var bool: x);
+		function var bool: fail() :: promise_total = let {
+			var bool: y; constraint abort("nested failure");
+		} in y;
+		predicate expand(var bool: x) :: mzn_delayed = let {
+			constraint leaf(x);
+			var bool: y = fail(); constraint leaf(y);
+		} in true;
+		var bool: x :: output; constraint expand(x);
+	"#,
+	);
+	let mut i = Interpreter::new(&ir);
+	i.run().unwrap();
+	let group = declared_group(&i, 1);
+	let committed: Vec<_> = group.constraints().collect();
+	let error = i
+		.eval(committed[0].function, &committed[0].arguments)
+		.unwrap_err();
+	assert_eq!(error.kind, RuntimeErrorKind::Abort("nested failure".into()));
+	assert_eq!(group.constraints().collect::<Vec<_>>(), committed);
+	assert_eq!(i.run().unwrap_err().kind, RuntimeErrorKind::AlreadyAborted);
+}
+
+#[test]
 fn captured_outputs_follow_the_destination_groups_ownership() {
+	use shackle_ir::{Expression, FreshVariable, Instruction};
+
 	let mut ir = program(
 		r#"
 		predicate use_aux(var bool: x, var bool: y);
@@ -128,41 +214,56 @@ fn captured_outputs_follow_the_destination_groups_ownership() {
 		.iter_mut()
 		.find(|(_, f)| ir.strings[f.name] == "expand_root")
 		.unwrap();
-	let (_, fresh) = expand
+	let is_defined = expand
 		.body
 		.iter_mut()
-		.find(|(_, instruction)| {
-			matches!(
-				instruction,
-				shackle_ir::Instruction::Assign {
-					expression: shackle_ir::Expression::FreshVariable(_),
-					..
-				}
-			)
+		.find_map(|(_, instruction)| match instruction {
+			Instruction::Assign {
+				expression: Expression::FreshVariable(FreshVariable::VarBool { is_defined }),
+				..
+			} => Some(is_defined),
+			_ => None,
 		})
 		.unwrap();
-	let shackle_ir::Instruction::Assign { expression, .. } = fresh else {
-		unreachable!()
-	};
-	*expression = shackle_ir::Expression::FreshVariable(shackle_ir::FreshVariable::VarBool {
-		is_defined: true,
-	});
+	*is_defined = true;
 
 	let mut i = Interpreter::new(&ir);
 	i.run().unwrap();
+	let root = declared_group(&i, 2);
 	let group = variables(&i)
 		.iter()
-		.find_map(Value::defining_constraints)
+		.filter_map(Value::defining_constraints)
+		.find(|group| !group.same_group(&root))
 		.unwrap();
-	assert_eq!(i.nanozinc().declarations().len(), 2);
+	assert_eq!(i.nanozinc().declarations().len(), 3);
 	i.evaluate_delayed_constraints().unwrap();
 
-	assert!(i.nanozinc().root_constraints().is_empty());
-	assert!(i.nanozinc().declarations()[2].upgrade().is_none());
-	let auxiliary = i.nanozinc().declarations()[3].upgrade().unwrap();
-	assert!(group.same_group(&auxiliary.defining_constraints().unwrap()));
+	let captured_groups: Vec<_> = i.nanozinc().declarations()[3..]
+		.iter()
+		.map(|variable| variable.upgrade().unwrap().defining_constraints().unwrap())
+		.collect();
+	assert_eq!(captured_groups.len(), 2);
+	assert!(
+		captured_groups
+			.iter()
+			.any(|captured| captured.same_group(&root))
+	);
+	assert!(
+		captured_groups
+			.iter()
+			.any(|captured| captured.same_group(&group))
+	);
+	assert_eq!(names(&ir, root.constraints()), ["use_aux"]);
+	assert_eq!(root.outputs().len(), 2);
 	assert_eq!(names(&ir, group.constraints()), ["use_aux"]);
 	assert_eq!(group.outputs().len(), 2);
+	assert_eq!(
+		i.nanozinc_mut()
+			.print(&ir)
+			.matches("constraint use_aux(")
+			.count(),
+		2
+	);
 }
 
 #[test]
@@ -200,7 +301,7 @@ fn annotations_are_forwarded_by_the_body() {
 	let mut i = Interpreter::new(&ir);
 	i.run().unwrap();
 	i.evaluate_delayed_constraints().unwrap();
-	let constraints = i.nanozinc().root_constraints();
+	let constraints: Vec<_> = declared_group(&i, 1).constraints().collect();
 	assert_eq!(constraints.len(), 2);
 	assert_eq!(constraints[0].annotations.len(), 1);
 	let DataView::Annotation(a) = constraints[0].annotations[0].deref() else {
@@ -289,7 +390,7 @@ fn removed_definition_retains_dormant_output_until_group_dies() {
 }
 
 #[test]
-fn decomposition_errors_abort_and_discard_pending_scopes() {
+fn decomposition_errors_permanently_abort_execution() {
 	for body in ["false", "abort(\"delayed failure\")"] {
 		let ir = program(&format!(
 			r#"
@@ -306,8 +407,6 @@ fn decomposition_errors_abort_and_discard_pending_scopes() {
 		));
 		assert!(!error.stack_trace.is_empty());
 		assert_eq!(i.state, InterpreterState::Aborted);
-		assert_eq!(i.call_frame_count(), 0);
-		assert!(!i.nanozinc().has_pending());
 		assert_eq!(
 			i.evaluate_delayed_constraints().unwrap_err().kind,
 			RuntimeErrorKind::AlreadyAborted
@@ -326,13 +425,15 @@ fn bodyless_delayed_call_is_an_error() {
 		.unwrap()
 		.0;
 	let variable = i.nanozinc_mut().add_var_bool(false);
+	i.nanozinc_mut().push_root_scope();
 	i.nanozinc_mut()
 		.add_constraint(function, [variable], [], true);
+	i.nanozinc_mut().pop_pending();
 	assert!(matches!(
 		i.evaluate_delayed_constraints().unwrap_err().kind,
 		RuntimeErrorKind::DelayedCall(_)
 	));
-	assert!(!i.nanozinc().has_pending());
+	assert_eq!(i.state, InterpreterState::Aborted);
 }
 
 #[test]
@@ -354,6 +455,7 @@ fn new_groups_and_top_level_calls_wait_for_the_next_round() {
 	);
 	let mut i = Interpreter::new(&ir);
 	i.run().unwrap();
+	let root = declared_group(&i, 1);
 	i.evaluate_delayed_constraints().unwrap();
 	assert_eq!(
 		names(&ir, i.nanozinc().delayed_constraints_snapshot()),
@@ -362,8 +464,12 @@ fn new_groups_and_top_level_calls_wait_for_the_next_round() {
 	i.evaluate_delayed_constraints().unwrap();
 	assert!(i.nanozinc().delayed_constraints_snapshot().is_empty());
 	let vars = variables(&i);
-	assert_eq!(vars.len(), 2);
-	let group = vars.iter().find_map(Value::defining_constraints).unwrap();
+	assert_eq!(vars.len(), 3);
+	let group = vars
+		.iter()
+		.filter_map(Value::defining_constraints)
+		.find(|group| !group.same_group(&root))
+		.unwrap();
 	assert_eq!(names(&ir, group.constraints()), ["leaf"]);
 }
 
@@ -393,12 +499,14 @@ fn missing_inputs_and_active_frames_do_not_consume_delayed_calls() {
 		i.evaluate_delayed_constraints().unwrap_err().kind,
 		RuntimeErrorKind::DelayedCall(_)
 	));
+	let _ = i.stack.pop_call_frame();
 	i.run().unwrap();
 	assert_eq!(i.state, InterpreterState::Paused);
+	assert_eq!(declared_group(&i, 1).constraints().count(), 1);
 }
 
 #[test]
-fn failure_inside_nested_total_call_discards_all_capture_scopes() {
+fn failure_inside_nested_total_call_leaves_original_constraints() {
 	let ir = program(
 		r#"
 		predicate leaf(var bool: x);
@@ -406,6 +514,7 @@ fn failure_inside_nested_total_call_discards_all_capture_scopes() {
 			var bool: y; constraint abort("nested failure");
 		} in y;
 		predicate expand(var bool: x) :: mzn_delayed = let {
+			constraint leaf(x);
 			var bool: y = bad(); constraint leaf(y);
 		} in true;
 		function var bool: make() :: promise_total = let {
@@ -416,13 +525,12 @@ fn failure_inside_nested_total_call_discards_all_capture_scopes() {
 	);
 	let mut i = Interpreter::new(&ir);
 	i.run().unwrap();
-	let old_count = variables(&i).len();
+	let group = declared_group(&i, 0);
+	let committed: Vec<_> = group.constraints().collect();
 	let error = i.evaluate_delayed_constraints().unwrap_err();
 	assert_eq!(error.kind, RuntimeErrorKind::Abort("nested failure".into()));
 	assert!(error.stack_trace.len() >= 2);
-	assert!(!i.nanozinc().has_pending());
-	assert_eq!(i.call_frame_count(), 0);
-	assert_eq!(variables(&i).len(), old_count);
+	assert_eq!(group.constraints().collect::<Vec<_>>(), committed);
 }
 
 #[test]
@@ -455,7 +563,6 @@ fn arithmetic_failure_in_a_delayed_body_retains_its_location() {
 	assert!(matches!(error.kind, RuntimeErrorKind::Arithmetic(_)));
 	assert!(!error.stack_trace.is_empty());
 	assert_eq!(i.state, InterpreterState::Aborted);
-	assert!(!i.nanozinc().has_pending());
 }
 
 #[test]

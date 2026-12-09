@@ -367,13 +367,11 @@ fn apply_assignments(bindings: &[SolutionVariable], values: &[OwnedValue]) -> Re
 
 fn evaluate_output(interpreter: &mut Interpreter<'_>) -> Result<()> {
 	let declaration_count = interpreter.nanozinc().declarations().len();
-	let constraint_count = interpreter.nanozinc().root_constraint_count();
 	interpreter
 		.eval(interpreter.program().output_entry_point, &[])
 		.map_err(runtime_error)?;
-	if interpreter.nanozinc().declarations().len() != declaration_count
-		|| interpreter.nanozinc().root_constraint_count() != constraint_count
-	{
+	// Committing a nonempty root scope also registers its Boolean.
+	if interpreter.nanozinc().declarations().len() != declaration_count {
 		return Err(error("output evaluation added solver model items"));
 	}
 	Ok(())
@@ -427,7 +425,7 @@ mod tests {
 		assert_eq!(ir.functions.insert(function.clone()), predicate);
 		let _ = function.body.insert(Instruction::ReturnRoot);
 		ir.main_entry_point = ir.functions.insert(function.clone());
-		for (instruction, (declarations, constraints)) in [
+		for (instruction, (expired, constraints)) in [
 			(
 				Instruction::Assign {
 					slot: SlotId::Relative(1.try_into().unwrap()),
@@ -436,7 +434,7 @@ mod tests {
 					}),
 					in_solution: false,
 				},
-				(1, 0),
+				(true, 0),
 			),
 			(
 				Instruction::Constraint {
@@ -448,7 +446,7 @@ mod tests {
 						forward_annotations: false,
 					}),
 				},
-				(0, 1),
+				(false, 1),
 			),
 		] {
 			function.body = Default::default();
@@ -461,14 +459,14 @@ mod tests {
 				err.to_string()
 					.contains("output evaluation added solver model items")
 			);
-			assert_eq!(interpreter.nanozinc().declarations().len(), declarations);
-			assert_eq!(interpreter.nanozinc().root_constraint_count(), constraints);
-			assert!(
-				interpreter
-					.nanozinc()
-					.declarations()
-					.iter()
-					.all(|v| v.upgrade().is_none())
+			let declarations = interpreter.nanozinc().declarations();
+			assert_eq!(declarations.len(), 1);
+			let value = declarations[0].upgrade();
+			assert_eq!(value.is_none(), expired);
+			let group = value.and_then(|value| value.defining_constraints());
+			assert_eq!(
+				group.map_or(0, |group| group.constraints().count()),
+				constraints
 			);
 		}
 	}

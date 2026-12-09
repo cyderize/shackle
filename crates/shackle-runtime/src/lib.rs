@@ -210,13 +210,15 @@ impl<'a> Interpreter<'a> {
 
 	/// Run the interpreter until it halts. Missing inputs can be bound and retried;
 	/// an error during execution permanently aborts this interpreter.
-	/// Side effects completed before the error are not rolled back.
+	/// Root constraints commit on successful return.
 	pub fn run(&mut self) -> Result<(), RuntimeError> {
 		if self.state == InterpreterState::Aborted {
 			return Err(RuntimeError::already_aborted());
 		}
 		self.start_execution()?;
 		if self.stack.call_frame_count() == 0 {
+			let pending_count =
+				self.begin_call_scope(self.program.functions[self.pc.function].promise_total);
 			self.stack.push_call_frame(
 				CallFrame {
 					return_address: self.pc,
@@ -224,7 +226,7 @@ impl<'a> Interpreter<'a> {
 					in_solution_slot: false,
 					halt_on_return: true,
 					annotations: Vec::new(),
-					nanozinc_pending_count: 0,
+					nanozinc_pending_count: pending_count,
 				},
 				self.program.functions[self.pc.function].slot_count,
 			);
@@ -240,7 +242,7 @@ impl<'a> Interpreter<'a> {
 
 	/// Evaluate a function. Missing inputs can be bound and retried;
 	/// an error during execution permanently aborts this interpreter.
-	/// Side effects completed before the error are not rolled back.
+	/// Root constraints commit on successful return.
 	pub fn eval(
 		&mut self,
 		function: FunctionId,
@@ -271,6 +273,12 @@ impl<'a> Interpreter<'a> {
 		self.state = InterpreterState::Running;
 		let old_pc = self.pc;
 		let return_slot = SlotIndex::first();
+		// Delayed constraint evaluation has already opened its capture.
+		let pending_count = if constraint {
+			0
+		} else {
+			self.begin_call_scope(self.program.functions[function].promise_total)
+		};
 		self.stack.push_call_frame(
 			CallFrame {
 				return_address: old_pc,
@@ -278,7 +286,7 @@ impl<'a> Interpreter<'a> {
 				in_solution_slot: false,
 				halt_on_return: true,
 				annotations,
-				nanozinc_pending_count: 0,
+				nanozinc_pending_count: pending_count,
 			},
 			self.program.functions[function].slot_count,
 		);
@@ -297,10 +305,11 @@ impl<'a> Interpreter<'a> {
 			self.step()?;
 		}
 		if constraint && self.stack[return_slot] != Value::from(true) {
+			let stack_trace = self.stack.trace(self.program, last_address);
 			self.state = InterpreterState::Aborted;
 			return Err(RuntimeError {
 				kind: RuntimeErrorKind::ConstraintFalse,
-				stack_trace: self.stack.trace(self.program, last_address),
+				stack_trace,
 			});
 		}
 		assert_eq!(self.pc, old_pc);
@@ -308,14 +317,30 @@ impl<'a> Interpreter<'a> {
 		Ok(self.stack[return_slot].clone())
 	}
 
-	/// Step forward one instruction. Missing inputs can be bound and retried;
-	/// an error during execution permanently aborts this interpreter.
-	/// The current instruction must have a call frame if it uses one.
+	fn begin_call_scope(&mut self, promise_total: bool) -> usize {
+		if promise_total {
+			self.nanozinc.push_pending();
+		} else if self.stack.call_frame_count() == 0 && !self.nanozinc.has_pending() {
+			self.nanozinc.push_root_scope();
+		} else {
+			return 0;
+		}
+		1
+	}
+
+	/// Step forward one instruction in an active call frame.
+	/// Without a call frame, return an error before starting execution.
+	/// An error during execution permanently aborts this interpreter.
 	pub fn step(&mut self) -> Result<(), RuntimeError> {
 		if self.state == InterpreterState::Aborted {
 			return Err(RuntimeError::already_aborted());
 		}
-		self.start_execution()?;
+		if self.call_frame_count() == 0 {
+			return Err(RuntimeError {
+				kind: RuntimeErrorKind::NoActiveCallFrame,
+				stack_trace: Vec::new(),
+			});
+		}
 		let address = self.pc;
 		match self.execute_step() {
 			Ok(()) => Ok(()),
@@ -392,10 +417,8 @@ impl<'a> Interpreter<'a> {
 				}
 				let arguments: Vec<_> =
 					c.arguments.iter().map(|arg| self.eval_value(arg)).collect();
-				let promise_total = self.program.functions[c.function].promise_total;
-				if promise_total {
-					self.nanozinc_mut().push_pending();
-				}
+				let pending_count =
+					self.begin_call_scope(self.program.functions[c.function].promise_total);
 				self.stack.push_call_frame(
 					CallFrame {
 						return_address: self.pc,
@@ -403,7 +426,7 @@ impl<'a> Interpreter<'a> {
 						in_solution_slot: *in_solution,
 						halt_on_return: false,
 						annotations,
-						nanozinc_pending_count: promise_total.into(),
+						nanozinc_pending_count: pending_count,
 					},
 					self.program.functions[c.function].slot_count,
 				);
@@ -773,7 +796,6 @@ impl<'a> Interpreter<'a> {
 		self.start_execution()?;
 		let owners = self.nanozinc.delayed_owners();
 		for owner in owners {
-			let is_root = self.nanozinc.is_root_owner(&owner);
 			let mut outputs = owner.outputs.clone();
 			let mut replacements = Vec::new();
 			for call in &owner.constraints {
@@ -782,28 +804,15 @@ impl<'a> Interpreter<'a> {
 					continue;
 				}
 				self.nanozinc.begin_delayed_capture();
-				let result = self.eval_with_annotations(
+				let _ = self.eval_with_annotations(
 					call.function,
 					&call.arguments,
 					call.annotations.clone(),
 					true,
-				);
-				if let Err(err) = result {
-					self.nanozinc.discard_delayed_capture();
-					// The error already owns its trace. Drop failed call frames so
-					// their values do not keep unfinished captures alive.
-					while self.call_frame_count() != 0 {
-						let _ = self.stack.pop_call_frame();
-					}
-					return Err(err);
-				}
+				)?;
 				let captured = self.nanozinc.finish_delayed_capture();
-				if is_root {
-					replacements.extend(captured.install());
-				} else {
-					outputs.extend(captured.variables_defined);
-					replacements.extend(captured.constraints);
-				}
+				outputs.extend(captured.variables_defined);
+				replacements.extend(captured.constraints);
 			}
 			self.nanozinc
 				.commit_delayed_owner(owner, &replacements, &outputs);
@@ -960,12 +969,12 @@ mod tests {
 			["capacity"]
 		);
 		assert!(program.input("capacity").is_some());
-		for entry in 0..3 {
+		for use_eval in [false, true] {
 			let mut interpreter = Interpreter::new(&program);
-			let error = match entry {
-				0 => interpreter.run().unwrap_err(),
-				1 => interpreter.step().unwrap_err(),
-				_ => interpreter.eval(program.main_entry_point, &[]).unwrap_err(),
+			let error = if use_eval {
+				interpreter.eval(program.main_entry_point, &[]).unwrap_err()
+			} else {
+				interpreter.run().unwrap_err()
 			};
 			assert_eq!(
 				error.kind,
@@ -1034,10 +1043,10 @@ mod tests {
 	}
 
 	#[test]
-	fn input_binding_freezes_for_eval_and_step() {
+	fn input_binding_freezes_only_after_execution_starts() {
 		use std::num::NonZeroU32;
 
-		use shackle_ir::{Input, Instruction, SlotId};
+		use shackle_ir::{Input, SlotId};
 
 		use crate::{InputBindingError, Value};
 		let mut program = value_test_program();
@@ -1045,25 +1054,23 @@ mod tests {
 			name: "n".into(),
 			slot: SlotId::Absolute(NonZeroU32::new(1).unwrap()),
 		});
+		let mut step = Interpreter::new(&program);
+		let error = step.step().unwrap_err();
+		assert_eq!(error.kind, RuntimeErrorKind::NoActiveCallFrame);
+		assert_eq!(step.call_frame_count(), 0);
+		assert!(!step.nanozinc().has_pending());
+		step.set_input("n", Value::from(1)).unwrap();
+		step.run().unwrap();
+		assert_eq!(
+			step.step().unwrap_err().kind,
+			RuntimeErrorKind::NoActiveCallFrame
+		);
+
 		let mut eval = Interpreter::new(&program);
 		eval.set_input("n", Value::from(1)).unwrap();
 		let _ = eval.eval(program.main_entry_point, &[]).unwrap();
 		assert_eq!(
 			eval.set_input("n", Value::from(2)),
-			Err(InputBindingError::ExecutionStarted)
-		);
-		drop(eval);
-		let first = program.functions[program.main_entry_point]
-			.body
-			.keys()
-			.next()
-			.unwrap();
-		program.functions[program.main_entry_point].body[first] = Instruction::NoOp;
-		let mut step = Interpreter::new(&program);
-		step.set_input("n", Value::from(1)).unwrap();
-		step.step().unwrap();
-		assert_eq!(
-			step.set_input("n", Value::from(2)),
 			Err(InputBindingError::ExecutionStarted)
 		);
 	}
@@ -1330,7 +1337,9 @@ mod tests {
 		interpreter.run().unwrap();
 		expect![[r#"
     var 1..1 ∪ 3..3 ∪ 5..5: _X_INTRODUCED_0 :: output_var;
+    var true: _X_INTRODUCED_1; % defined by group 1
 
+    % defining group 1
     constraint foo(_X_INTRODUCED_0);
 
     solve satisfy;
@@ -1460,6 +1469,61 @@ mod tests {
     solve satisfy;
 "#]]
 			.assert_eq(&interpreter.nanozinc_mut().print(&program));
+			drop(interpreter);
+
+			if !outer_total {
+				let mut body = Arena::default();
+				let literal =
+					shackle_ir::Value::Literal(Literal::Boolean(shackle_hir::BooleanLiteral(true)));
+				let mut root_call = call(predicate, vec![literal]);
+				root_call.kind = CallType::Predicate;
+				let _ = body.insert(Instruction::Constraint {
+					expression: Expression::Call(root_call),
+				});
+				let _ = body.insert(Instruction::Return {
+					expression: Expression::Call(call(total, vec![])),
+				});
+				program.functions[wrapper].body = body;
+			}
+			let mut interpreter = Interpreter::new(&program);
+			let variable = interpreter.eval(wrapper, &[]).unwrap();
+			assert_eq!(
+				variable
+					.defining_constraints()
+					.unwrap()
+					.constraints()
+					.count(),
+				1
+			);
+			let declarations = interpreter.nanozinc().declarations();
+			let declaration_count = declarations.len();
+			assert_eq!(declaration_count, 1 + usize::from(!outer_total));
+			let root = declarations
+				.get(1)
+				.map(|root| root.upgrade().unwrap().defining_constraints().unwrap());
+			let committed: Vec<_> = root.iter().flat_map(|group| group.constraints()).collect();
+			if root.is_some() {
+				assert_eq!(committed.len(), 1);
+				assert_eq!(committed[0].arguments, [Value::from(true)]);
+			}
+			assert!(!interpreter.nanozinc().has_pending());
+			let variable = interpreter.eval(total, &[]).unwrap();
+			assert_eq!(
+				variable
+					.defining_constraints()
+					.unwrap()
+					.constraints()
+					.count(),
+				1
+			);
+			assert_eq!(
+				interpreter.nanozinc().declarations().len(),
+				declaration_count + 1
+			);
+			if let Some(root) = root {
+				assert_eq!(root.constraints().collect::<Vec<_>>(), committed);
+			}
+			assert!(!interpreter.nanozinc().has_pending());
 		}
 	}
 

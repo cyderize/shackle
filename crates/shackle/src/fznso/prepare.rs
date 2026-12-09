@@ -110,6 +110,47 @@ mod tests {
 	}
 
 	#[test]
+	fn root_fallback_posts_each_constraint_once_and_exposes_only_model_decisions() {
+		use shackle_ir::{Expression, FreshVariable, Instruction};
+
+		let mut ir = program(
+			r#"
+			function var bool: forall(array[int] of var bool: xs);
+			predicate fzn_leaf(var bool: x);
+			predicate fzn_expand(var bool: x) :: mzn_delayed = let {
+				var bool: y; constraint fzn_leaf(x); constraint fzn_leaf(y);
+			} in true;
+			var bool: x :: output;
+			constraint fzn_expand(x);
+		"#,
+		);
+		let (_, expand) = ir
+			.functions
+			.iter_mut()
+			.find(|(_, f)| ir.strings[f.name] == "fzn_expand_root")
+			.unwrap();
+		let is_defined = expand
+			.body
+			.iter_mut()
+			.find_map(|(_, instruction)| match instruction {
+				Instruction::Assign {
+					expression: Expression::FreshVariable(FreshVariable::VarBool { is_defined }),
+					..
+				} => Some(is_defined),
+				_ => None,
+			})
+			.unwrap();
+		*is_defined = true;
+
+		let mut i = Interpreter::new(&ir);
+		i.run().unwrap();
+		let adapter = prepare(&mut i, &ir, &caps(false)).unwrap().unwrap();
+		assert_eq!(adapter.model.constraint_len(), 2);
+		assert_eq!(adapter.model.decision_len(), 2);
+		assert_eq!(adapter.solution_variables.len(), 1);
+	}
+
+	#[test]
 	fn false_and_unsupported_primitive_decompositions_preserve_their_meaning() {
 		for (body, infeasible) in [("false", true), ("abort(\"primitive unsupported\")", false)] {
 			let ir = program(&format!(

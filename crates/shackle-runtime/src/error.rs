@@ -47,6 +47,9 @@ pub enum RuntimeErrorKind {
 	/// External inputs have not been bound; execution has not started.
 	#[error("Missing inputs: {}", .0.join(", "))]
 	MissingInputs(Vec<String>),
+	/// No call is active for single-step execution.
+	#[error("Cannot step without an active call frame")]
+	NoActiveCallFrame,
 	/// The program explicitly aborted.
 	#[error("Abort: {0}")]
 	Abort(String),

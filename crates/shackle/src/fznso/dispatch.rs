@@ -10,40 +10,12 @@ const F: Type = Type::new(TypeBase::FznsoTypeBaseFloat);
 const VI: Type = I.decision(true);
 const VB: Type = B.decision(true);
 
-/// Recover the external identifier of a posted call.
-///
-/// Bodied NanoZinc calls are explicitly delayed predicates. Their compiler-
-/// generated root versions end in ReturnRoot; only those lose one `_root`
-/// suffix. A source identifier ending in `_root` therefore keeps its own
-/// suffix, and bodyless backend helpers keep their exact external names.
-/// Ordinary user predicates are evaluated normally, not intercepted by name.
-pub(super) fn identifier(
-	ir: &shackle_ir::Program,
-	function: shackle_ir::FunctionId,
-) -> Option<&str> {
-	let f = &ir.functions[function];
-	let name = &ir.strings[f.name];
-	let name = name.split_once('<').map_or(name.as_str(), |(base, _)| base);
-	if f.body.is_empty() {
-		return Some(name.strip_prefix("fzn_").unwrap_or(name));
-	}
-	let name = name.strip_prefix("fzn_")?;
-	if matches!(
-		f.body.iter().last(),
-		Some((_, shackle_ir::Instruction::ReturnRoot))
-	) {
-		name.strip_suffix("_root")
-	} else {
-		None
-	}
-}
-
 pub(super) fn signature<'a>(
 	caps: &'a Capabilities,
 	ir: &shackle_ir::Program,
 	call: &Constraint,
 ) -> Option<(&'a str, &'a [Type])> {
-	let ident = identifier(ir, call.function)?;
+	let ident = ir.constraint_identifier(call.function)?;
 	caps.constraints
 		.iter()
 		.find(|(name, types)| {
@@ -147,7 +119,7 @@ mod tests {
 			("int_all_different_root", true, None),
 		] {
 			assert_eq!(
-				identifier(&ir(name, body), shackle_ir::FunctionId::new(1)),
+				ir(name, body).constraint_identifier(shackle_ir::FunctionId::new(1)),
 				expected
 			);
 		}

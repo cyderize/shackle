@@ -93,6 +93,29 @@ impl Program {
 		self.inputs.iter().find(|input| input.name == name)
 	}
 
+	/// Recover the external name of a posted NanoZinc constraint.
+	///
+	/// Bodyless predicates retain their source name apart from the FZnSO prefix
+	/// and specialisation suffix. Posted delayed predicates additionally lose
+	/// the compiler-generated root suffix.
+	pub fn constraint_identifier(&self, function: FunctionId) -> Option<&str> {
+		let function = &self.functions[function];
+		let name = &self.strings[function.name];
+		let name = name.split_once('<').map_or(name.as_str(), |(base, _)| base);
+		if function.body.is_empty() {
+			return Some(name.strip_prefix("fzn_").unwrap_or(name));
+		}
+		let name = name.strip_prefix("fzn_")?;
+		if matches!(
+			function.body.iter().last(),
+			Some((_, Instruction::ReturnRoot))
+		) {
+			name.strip_suffix("_root")
+		} else {
+			None
+		}
+	}
+
 	/// Get the IR of the program
 	pub fn lower_from_mir(db: &dyn Db) -> Program {
 		let mir = shackle_mir::Model::lower_from_thir(db);

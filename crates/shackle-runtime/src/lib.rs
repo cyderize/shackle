@@ -798,9 +798,10 @@ impl<'a> Interpreter<'a> {
 		for owner in owners {
 			let mut outputs = owner.outputs.clone();
 			let mut replacements = Vec::new();
-			for call in &owner.constraints {
+			for entry in &owner.constraints {
+				let call = &entry.call;
 				if !call.is_delayed {
-					replacements.push(call.clone());
+					replacements.push(entry.clone());
 					continue;
 				}
 				self.nanozinc.begin_delayed_capture();

@@ -21,6 +21,7 @@ pub struct NanoZinc {
 	roots: Vec<Value>,
 	retained_domains: Vec<Value>,
 	next_id: AtomicU64,
+	next_constraint_id: u64,
 	pending: Vec<PendingNanoZinc>,
 	solve: Solve,
 }
@@ -137,11 +138,16 @@ impl NanoZinc {
 			.pending
 			.last_mut()
 			.expect("adding a constraint requires a pending NanoZinc scope");
-		pending.constraints.push(Constraint {
-			function,
-			arguments: arguments.into_iter().collect(),
-			annotations: annotations.into_iter().collect(),
-			is_delayed,
+		let id = ConstraintId(self.next_constraint_id);
+		self.next_constraint_id += 1;
+		pending.constraints.push(ConstraintOccurrence {
+			id,
+			call: Constraint {
+				function,
+				arguments: arguments.into_iter().collect(),
+				annotations: annotations.into_iter().collect(),
+				is_delayed,
+			},
 		});
 	}
 
@@ -195,7 +201,8 @@ impl NanoZinc {
 	pub fn delayed_constraints_snapshot(&self) -> Vec<Constraint> {
 		self.delayed_owners()
 			.into_iter()
-			.flat_map(|owner| owner.constraints.into_iter().filter(|c| c.is_delayed))
+			.flat_map(|owner| owner.constraints.into_iter().map(|entry| entry.call))
+			.filter(|call| call.is_delayed)
 			.collect()
 	}
 
@@ -217,9 +224,8 @@ impl NanoZinc {
 				let selected: Vec<_> = owner
 					.constraints
 					.iter()
-					.enumerate()
-					.filter_map(|(index, call)| {
-						(call.is_delayed && predicate(call)).then_some(index)
+					.filter_map(|entry| {
+						(entry.call.is_delayed && predicate(&entry.call)).then_some(entry.id)
 					})
 					.collect();
 				(owner, selected)
@@ -229,7 +235,8 @@ impl NanoZinc {
 		for (owner, selected) in decisions {
 			completed += selected.len();
 			let mut state = owner.group.live_group().state.lock().unwrap();
-			for index in selected {
+			for id in selected {
+				let index = state.constraint_indices[&id];
 				state.constraints[index].is_delayed = false;
 			}
 		}
@@ -287,7 +294,7 @@ impl NanoZinc {
 			}
 			owners.push(DelayedOwner::new(group, &mut todo));
 		}
-		owners.retain(|owner| owner.constraints.iter().any(|c| c.is_delayed));
+		owners.retain(|owner| owner.constraints.iter().any(|entry| entry.call.is_delayed));
 		owners
 	}
 
@@ -308,7 +315,7 @@ impl NanoZinc {
 	pub(crate) fn commit_delayed_owner(
 		&mut self,
 		owner: DelayedOwner,
-		replacements: &[Constraint],
+		replacements: &[ConstraintOccurrence],
 		outputs: &FxHashSet<Value>,
 	) {
 		owner.group.replace(outputs, replacements);
@@ -580,23 +587,65 @@ pub struct Constraint<T = Value> {
 	pub is_delayed: bool,
 }
 
-/// A constraint stored by an owner group.
+/// Identity of a constraint occurrence within a NanoZinc model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ConstraintId(u64);
+
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ConstraintOccurrence {
+	id: ConstraintId,
+	pub(crate) call: Constraint,
+}
+
+/// A constraint stored by an owner group.
+#[derive(Debug, Clone)]
 struct DefiningConstraint {
+	id: ConstraintId,
 	function: shackle_ir::FunctionId,
 	arguments: Vec<DefiningConstraintArgument>,
 	annotations: Vec<DefiningConstraintArgument>,
 	is_delayed: bool,
 }
 
+impl PartialEq for DefiningConstraint {
+	fn eq(&self, other: &Self) -> bool {
+		self.function == other.function
+			&& self.arguments == other.arguments
+			&& self.annotations == other.annotations
+			&& self.is_delayed == other.is_delayed
+	}
+}
+
 impl DefiningConstraint {
-	fn new(c: &Constraint, outputs: &FxHashSet<Value>) -> Self {
+	fn new(entry: &ConstraintOccurrence, outputs: &FxHashSet<Value>) -> Self {
+		let c = &entry.call;
 		let encode = |value: &Value| DefiningConstraintArgument::new(value, outputs);
 		Self {
+			id: entry.id,
 			function: c.function,
 			arguments: c.arguments.iter().map(encode).collect(),
 			annotations: c.annotations.iter().map(encode).collect(),
 			is_delayed: c.is_delayed,
+		}
+	}
+
+	fn materialise(&self) -> ConstraintOccurrence {
+		ConstraintOccurrence {
+			id: self.id,
+			call: Constraint {
+				function: self.function,
+				arguments: self
+					.arguments
+					.iter()
+					.map(DefiningConstraintArgument::to_value)
+					.collect(),
+				annotations: self
+					.annotations
+					.iter()
+					.map(DefiningConstraintArgument::to_value)
+					.collect(),
+				is_delayed: self.is_delayed,
+			},
 		}
 	}
 }
@@ -609,6 +658,7 @@ pub(crate) struct DefinitionGroup {
 #[derive(Clone, Default)]
 struct DefinitionState {
 	constraints: Vec<DefiningConstraint>,
+	constraint_indices: FxHashMap<ConstraintId, usize>,
 	// Membership survives removal of the last argument mentioning an output.
 	outputs: Vec<WeakValue>,
 	// External variables whose domains represent constraints removed from this group.
@@ -676,20 +726,13 @@ impl DefiningConstraints {
 	/// Release variable guards before iterating: materialising an argument may
 	/// lock the same variable to upgrade a weak reference.
 	pub fn constraints(&self) -> impl Iterator<Item = Constraint<Value>> + '_ {
-		self.snapshot().into_iter().map(|constraint| Constraint {
-			function: constraint.function,
-			arguments: constraint
-				.arguments
-				.iter()
-				.map(DefiningConstraintArgument::to_value)
-				.collect(),
-			annotations: constraint
-				.annotations
-				.iter()
-				.map(DefiningConstraintArgument::to_value)
-				.collect(),
-			is_delayed: constraint.is_delayed,
-		})
+		self.occurrences().map(|entry| entry.call)
+	}
+
+	fn occurrences(&self) -> impl Iterator<Item = ConstraintOccurrence> + '_ {
+		self.snapshot()
+			.into_iter()
+			.map(|record| record.materialise())
 	}
 
 	/// Whether both handles refer to the same allocated definition group.
@@ -735,14 +778,20 @@ impl DefiningConstraints {
 			.is_some_and(|weak| std::ptr::eq(weak.as_ptr(), group))
 	}
 
-	fn new(outputs: &FxHashSet<Value>, constraints: &[Constraint]) -> Self {
+	fn new(outputs: &FxHashSet<Value>, constraints: &[ConstraintOccurrence]) -> Self {
+		let records = constraints
+			.iter()
+			.map(|c| DefiningConstraint::new(c, outputs))
+			.collect();
 		Self {
 			constraints: Some(Arc::new(DefinitionGroup {
 				state: Mutex::new(DefinitionState {
-					constraints: constraints
+					constraint_indices: constraints
 						.iter()
-						.map(|c| DefiningConstraint::new(c, outputs))
+						.enumerate()
+						.map(|(index, entry)| (entry.id, index))
 						.collect(),
+					constraints: records,
 					outputs: outputs.iter().map(Value::downgrade).collect(),
 					retained_inputs: Vec::new(),
 				}),
@@ -816,15 +865,21 @@ impl DefiningConstraints {
 		removed.is_some()
 	}
 
-	fn replace(&self, outputs: &FxHashSet<Value>, constraints: &[Constraint]) {
+	fn replace(&self, outputs: &FxHashSet<Value>, constraints: &[ConstraintOccurrence]) {
 		let group = self.live_group();
 		let records = constraints
 			.iter()
 			.map(|c| DefiningConstraint::new(c, outputs))
 			.collect();
 		let members = outputs.iter().map(Value::downgrade).collect();
+		let indices = constraints
+			.iter()
+			.enumerate()
+			.map(|(index, entry)| (entry.id, index))
+			.collect();
 		let old = {
 			let mut state = group.state.lock().unwrap();
+			state.constraint_indices = indices;
 			(
 				std::mem::replace(&mut state.constraints, records),
 				std::mem::replace(&mut state.outputs, members),
@@ -972,23 +1027,24 @@ impl Default for Solve {
 pub(crate) struct PendingNanoZinc {
 	is_root: bool,
 	pub(crate) variables_defined: FxHashSet<Value>,
-	pub(crate) constraints: Vec<Constraint>,
+	pub(crate) constraints: Vec<ConstraintOccurrence>,
 }
 
 /// A retained snapshot of one owner for one delayed-evaluation round.
 pub(crate) struct DelayedOwner {
 	group: DefiningConstraints,
-	pub(crate) constraints: Vec<Constraint>,
+	pub(crate) constraints: Vec<ConstraintOccurrence>,
 	pub(crate) outputs: FxHashSet<Value>,
 }
 
 impl DelayedOwner {
 	fn new(group: DefiningConstraints, todo: &mut Vec<Value>) -> Self {
 		let outputs = group.outputs();
-		let constraints: Vec<_> = group.constraints().collect();
+		let constraints: Vec<_> = group.occurrences().collect();
 		todo.extend(outputs.iter().cloned());
 		todo.extend(group.retained_inputs());
-		for constraint in &constraints {
+		for entry in &constraints {
+			let constraint = &entry.call;
 			todo.extend(
 				constraint
 					.arguments
@@ -1023,6 +1079,46 @@ mod tests {
 	use expect_test::expect;
 
 	use super::*;
+
+	#[test]
+	fn constraint_ids_distinguish_equal_calls_and_survive_owner_edits() {
+		let mut model = NanoZinc::default();
+		let function = shackle_ir::FunctionId::new(1);
+		model.push_root_scope();
+		model.add_constraint(function, [Value::from(1)], [], true);
+		model.add_constraint(function, [Value::from(1)], [], true);
+		let pending = &model.pending[0].constraints;
+		let (first, second) = (pending[0].id, pending[1].id);
+		assert_ne!(first, second);
+		model.pop_pending();
+		let mut complete_first = true;
+		assert_eq!(
+			model.complete_delayed_constraints(|_| std::mem::take(&mut complete_first)),
+			1
+		);
+		let owner = model.delayed_owners().pop().unwrap();
+		assert_eq!(owner.constraints[0].id, first);
+		assert_eq!(owner.constraints[1].id, second);
+		assert!(!owner.constraints[0].call.is_delayed);
+		assert!(owner.constraints[1].call.is_delayed);
+
+		model.begin_delayed_capture();
+		model.add_constraint(function, [Value::from(2)], [], false);
+		let mut captured = model.finish_delayed_capture().constraints;
+		let replacement = captured[0].id;
+		assert_ne!(replacement, second);
+		captured.insert(0, owner.constraints[0].clone());
+		let outputs = owner.outputs.clone();
+		model.commit_delayed_owner(owner, &captured, &outputs);
+		let group = model.roots[0].defining_constraints().unwrap();
+		assert_eq!(
+			group
+				.occurrences()
+				.map(|entry| entry.id)
+				.collect::<Vec<_>>(),
+			[first, replacement]
+		);
+	}
 
 	#[test]
 	#[should_panic(expected = "adding a constraint requires a pending NanoZinc scope")]
@@ -1360,7 +1456,7 @@ mod tests {
 		let owner = model.delayed_owners().pop().unwrap();
 		assert!(root.same_group(&owner.group));
 		let mut replacement = owner.constraints[0].clone();
-		replacement.is_delayed = false;
+		replacement.call.is_delayed = false;
 		let outputs = owner.outputs.clone();
 		model.commit_delayed_owner(owner, &[replacement], &outputs);
 

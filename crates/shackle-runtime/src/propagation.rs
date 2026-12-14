@@ -392,6 +392,7 @@ pub(crate) fn apply(
 
 pub(crate) fn drain(
 	rules: &[Rule],
+	visit_limit: Option<usize>,
 	mut intersect: impl FnMut(&Value, &Value) -> Result<bool, RuntimeErrorKind>,
 ) -> Result<Vec<bool>, RuntimeErrorKind> {
 	let mut watchers = FxHashMap::<_, Vec<usize>>::default();
@@ -406,7 +407,10 @@ pub(crate) fn drain(
 	let mut ready: VecDeque<_> = (0..rules.len()).collect();
 	let mut queued = vec![true; rules.len()];
 	let mut entailed = vec![false; rules.len()];
-	while let Some(index) = ready.pop_front() {
+	for _ in 0..visit_limit.unwrap_or(usize::MAX) {
+		let Some(index) = ready.pop_front() else {
+			break;
+		};
 		queued[index] = false;
 		let rule = &rules[index];
 		let visit = rule.visit()?;

@@ -219,7 +219,7 @@ impl<'a> Interpreter<'a> {
 	///
 	/// Remove entailed occurrences after retaining their domain restrictions.
 	pub fn finalise_root_propagation(&mut self) -> Result<(), RuntimeError> {
-		self.finalise_propagation_mode(false)
+		self.finalise_propagation_mode(false, None)
 	}
 
 	/// Enable immediate propagation of supported constraints in all posting scopes.
@@ -236,12 +236,18 @@ impl<'a> Interpreter<'a> {
 	}
 
 	/// Finalise the current propagation mode between evaluations.
+	///
+	/// Model handoff limits the total number of visits so slowly converging
+	/// propagation can leave the remaining constraints to the solver.
 	pub fn finalise_enabled_propagation(&mut self) -> Result<(), RuntimeError> {
-		match self.propagation {
-			PropagationMode::Disabled => Ok(()),
-			PropagationMode::Roots => self.finalise_root_propagation(),
-			PropagationMode::All => self.finalise_propagation(),
+		const HANDOFF_VISITS_PER_RULE: usize = 64;
+		if self.propagation == PropagationMode::Disabled {
+			return Ok(());
 		}
+		self.finalise_propagation_mode(
+			self.propagation == PropagationMode::All,
+			Some(HANDOFF_VISITS_PER_RULE),
+		)
 	}
 
 	/// Propagate supported constraints in root and shared definition groups.
@@ -249,10 +255,14 @@ impl<'a> Interpreter<'a> {
 	/// Call between evaluations or delayed batches. Shared defining constraints
 	/// with external proof inputs are retained.
 	pub fn finalise_propagation(&mut self) -> Result<(), RuntimeError> {
-		self.finalise_propagation_mode(true)
+		self.finalise_propagation_mode(true, None)
 	}
 
-	fn finalise_propagation_mode(&mut self, include_definitions: bool) -> Result<(), RuntimeError> {
+	fn finalise_propagation_mode(
+		&mut self,
+		include_definitions: bool,
+		visits_per_rule: Option<usize>,
+	) -> Result<(), RuntimeError> {
 		if self.state == InterpreterState::Aborted {
 			return Err(RuntimeError::already_aborted());
 		}
@@ -262,9 +272,9 @@ impl<'a> Interpreter<'a> {
 				stack_trace: Vec::new(),
 			});
 		}
-		if let Err(kind) = self
-			.nanozinc
-			.finalise_propagation(self.program, include_definitions)
+		if let Err(kind) =
+			self.nanozinc
+				.finalise_propagation(self.program, include_definitions, visits_per_rule)
 		{
 			self.state = InterpreterState::Aborted;
 			return Err(RuntimeError {

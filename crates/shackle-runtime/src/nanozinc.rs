@@ -182,6 +182,7 @@ impl NanoZinc {
 		&mut self,
 		program: &shackle_ir::Program,
 		include_definitions: bool,
+		visits_per_rule: Option<usize>,
 	) -> Result<(), RuntimeErrorKind> {
 		let roots: Vec<_> = self
 			.roots
@@ -210,7 +211,8 @@ impl NanoZinc {
 				}
 			}
 		}
-		let entailed = propagation::drain(&rules, Self::apply_reduction)?;
+		let visit_limit = visits_per_rule.map(|limit| limit.saturating_mul(rules.len()));
+		let entailed = propagation::drain(&rules, visit_limit, Self::apply_reduction)?;
 		let mut removals = vec![FxHashSet::default(); owners.len()];
 		let member_ids: Vec<FxHashSet<_>> = owners
 			.iter()

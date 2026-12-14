@@ -608,3 +608,23 @@ fn root_release_checks_holes_in_the_retained_domain() {
 	let y = interpreter.nanozinc().declarations()[1].upgrade().unwrap();
 	assert!(interpreter.nanozinc_mut().release_domain(&y));
 }
+
+#[test]
+fn handoff_bounds_work_and_keeps_constraints_on_a_slow_propagation_cycle() {
+	let ir = root_propagation_program(
+		"var 0..4096: x; var 0..4096: y;
+		constraint fzn_int_lin_le([1, -1], [x, y], 0);
+		constraint fzn_int_lin_le([1, -1], [y, x], -1);
+		solve satisfy;",
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_propagation();
+	interpreter.run().unwrap();
+	interpreter.finalise_enabled_propagation().unwrap();
+	let printed = interpreter.nanozinc_mut().print(&ir);
+	assert_eq!(
+		printed.matches("constraint fzn_int_lin_le").count(),
+		2,
+		"{printed}"
+	);
+}

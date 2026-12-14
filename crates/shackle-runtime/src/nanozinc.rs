@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
 	DataView, RuntimeErrorKind, Value,
-	propagation::{self, Restriction},
+	propagation::{self, Rule},
 	value::{INT_SET_INF, WeakValue},
 };
 
@@ -165,8 +165,11 @@ impl NanoZinc {
 	) -> Result<(), RuntimeErrorKind> {
 		if let Some(pending) = self.pending.last().filter(|pending| pending.is_root)
 			&& let Some(entry) = pending.constraints.last()
+			&& let Some(rule) = self.propagation_rule(program, &entry.call)
 		{
-			let _ = self.propagate_root_call(program, &entry.call)?;
+			propagation::apply(&rule, rule.visit()?, |variable, allowed| {
+				Self::apply_reduction(variable, allowed).map(|_| ())
+			})?;
 		}
 		Ok(())
 	}
@@ -180,43 +183,46 @@ impl NanoZinc {
 			.iter()
 			.filter_map(Value::defining_constraints)
 			.collect();
-		for group in groups {
-			let mut entailed = FxHashSet::default();
+		let mut rules = Vec::new();
+		let mut locations = Vec::new();
+		for (group_index, group) in groups.iter().enumerate() {
 			for entry in group.occurrences() {
-				match self.propagate_root_call(program, &entry.call)? {
-					RootEntailment::Unsupported => {}
-					RootEntailment::Tautology => {
-						let _ = entailed.insert(entry.id);
-					}
-					RootEntailment::Retain(variable) => {
-						self.retain_declared_domain(&variable);
-						let _ = entailed.insert(entry.id);
-					}
+				if let Some(rule) = self.propagation_rule(program, &entry.call) {
+					rules.push(rule);
+					locations.push((group_index, entry.id));
 				}
 			}
-			group.remove_occurrences(&entailed);
+		}
+		let entailed = propagation::drain(&rules, Self::apply_reduction)?;
+		let mut removals = vec![FxHashSet::default(); groups.len()];
+		for ((rule, (group, id)), entailed) in rules.iter().zip(locations).zip(entailed) {
+			if entailed {
+				for variable in rule.variables() {
+					self.retain_declared_domain(variable);
+				}
+				let _ = removals[group].insert(id);
+			}
+		}
+		drop(rules);
+		for (group, ids) in groups.iter().zip(removals) {
+			group.remove_occurrences(&ids);
 		}
 		Ok(())
 	}
 
-	fn propagate_root_call(
-		&self,
-		program: &shackle_ir::Program,
-		call: &Constraint,
-	) -> Result<RootEntailment, RuntimeErrorKind> {
-		match propagation::restriction(program, call) {
-			None => Ok(RootEntailment::Unsupported),
-			Some(Restriction::True) => Ok(RootEntailment::Tautology),
-			Some(Restriction::False) => Err(RuntimeErrorKind::ConstraintFalse),
-			Some(Restriction::Domain { variable, allowed }) => {
+	fn propagation_rule(&self, program: &shackle_ir::Program, call: &Constraint) -> Option<Rule> {
+		let rule = Rule::new(program, call)?;
+		rule.variables()
+			.iter()
+			.all(|variable| {
 				let id = variable.as_int_var().ident();
-				if !self.declares(id, &variable) {
-					return Ok(RootEntailment::Unsupported);
-				}
-				let _ = Self::intersect_int_domain(&variable, &allowed)?;
-				Ok(RootEntailment::Retain(variable))
-			}
-		}
+				self.declares(id, variable)
+			})
+			.then_some(rule)
+	}
+
+	fn apply_reduction(variable: &Value, allowed: &Value) -> Result<bool, RuntimeErrorKind> {
+		Self::intersect_int_domain(variable, allowed).map(|change| change.is_some())
 	}
 
 	fn intersect_int_domain(
@@ -672,12 +678,6 @@ pub struct Constraint<T = Value> {
 	pub annotations: Vec<Value>,
 	/// Whether this constraint requires further evaluation
 	pub is_delayed: bool,
-}
-
-enum RootEntailment {
-	Unsupported,
-	Tautology,
-	Retain(Value),
 }
 
 /// Identity of a constraint occurrence within a NanoZinc model.

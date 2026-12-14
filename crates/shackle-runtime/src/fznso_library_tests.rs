@@ -316,10 +316,10 @@ fn root_propagation_detects_non_divisible_unary_equality() {
 }
 
 #[test]
-fn root_propagation_combines_repeated_variables_and_keeps_non_unary_calls() {
+fn root_propagation_combines_repeated_variables_and_keeps_relational_calls() {
 	let ir = root_propagation_program(
 		"var 1..10: x; var 1..10: y;
-		constraint fzn_int_lin_le([1, 1], [x, y], 10);
+		constraint fzn_int_lin_le([1, 1], [x, y], 11);
 		constraint fzn_int_lin_le([1, -1, 1], [y, y, x], 4); solve satisfy;",
 	);
 	let mut interpreter = interpreter(&ir);
@@ -333,4 +333,62 @@ fn root_propagation_combines_repeated_variables_and_keeps_non_unary_calls() {
 		1,
 		"{printed}"
 	);
+}
+
+#[test]
+fn root_propagation_defers_transitive_wakeups_until_finalisation() {
+	let ir = root_propagation_program(
+		"var 1..10: x; var 1..10: y;
+		constraint fzn_int_lin_le([1, -1], [x, y], 0);
+		constraint fzn_int_lin_le([1], [y], 4); solve satisfy;",
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_root_propagation();
+	interpreter.run().unwrap();
+	let variables = interpreter.nanozinc().declarations();
+	let before: Vec<_> = variables[..2]
+		.iter()
+		.map(|value| {
+			value
+				.upgrade()
+				.unwrap()
+				.as_int_var()
+				.domain()
+				.unwrap()
+				.as_int_set()
+				.upper_bound()
+		})
+		.collect();
+	assert_eq!(before, [10.into(), 4.into()]);
+	interpreter.finalise_root_propagation().unwrap();
+	let after: Vec<_> = interpreter.nanozinc().declarations()[..2]
+		.iter()
+		.map(|value| {
+			value
+				.upgrade()
+				.unwrap()
+				.as_int_var()
+				.domain()
+				.unwrap()
+				.as_int_set()
+				.upper_bound()
+		})
+		.collect();
+	assert_eq!(after, [4.into(), 4.into()]);
+}
+
+#[test]
+fn root_propagation_uses_finite_residuals_with_an_unbounded_variable() {
+	let ir = root_propagation_program(
+		"var int: x; var 2..4: y;
+		constraint fzn_int_lin_le([1, 1], [x, y], 5); solve satisfy;",
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.run().unwrap();
+	interpreter.finalise_root_propagation().unwrap();
+	let x = interpreter.nanozinc().declarations()[0].upgrade().unwrap();
+	let domain = x.as_int_var().domain().unwrap();
+	let set = domain.as_int_set();
+	assert_eq!(set.lower_bound(), crate::IntVal::InfNeg);
+	assert_eq!(set.upper_bound(), 3.into());
 }

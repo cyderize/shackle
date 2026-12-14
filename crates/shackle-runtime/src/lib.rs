@@ -200,7 +200,7 @@ impl<'a> Interpreter<'a> {
 		&mut self.nanozinc
 	}
 
-	/// Enable direct propagation for supported unary integer root constraints.
+	/// Enable direct propagation for supported integer root constraints.
 	///
 	/// Call this during model construction. Finalise the model explicitly with
 	/// [`Self::finalise_root_propagation`] before handing it to a solver.
@@ -208,7 +208,9 @@ impl<'a> Interpreter<'a> {
 		self.root_propagation = true;
 	}
 
-	/// Propagate and remove supported unary integer root constraints after evaluation.
+	/// Propagate supported integer root constraints to a fixpoint after evaluation.
+	///
+	/// Remove entailed occurrences after retaining their domain restrictions.
 	pub fn finalise_root_propagation(&mut self) -> Result<(), RuntimeError> {
 		if self.state == InterpreterState::Aborted {
 			return Err(RuntimeError::already_aborted());

@@ -1,125 +1,312 @@
-//! Initial propagation rules for unconditional integer constraints on one variable.
+//! Propagation rules for unconditional integer constraints.
 
-use std::iter::once;
+use std::{collections::VecDeque, iter::once};
 
 use rangelist::IntervalIterator;
 use rustc_hash::FxHashMap;
 use shackle_ir::Program;
 
-use crate::{DataView, IntVal, Value, nanozinc::Constraint};
+use crate::{DataView, IntVal, RuntimeErrorKind, Value, nanozinc::Constraint, value::INT_SET_INF};
 
-pub(crate) enum Restriction {
-	True,
-	False,
-	Domain { variable: Value, allowed: Value },
+pub(crate) struct Rule {
+	variables: Vec<Value>,
+	relation: Relation,
 }
 
-pub(crate) fn restriction(program: &Program, call: &Constraint) -> Option<Restriction> {
-	match (
-		program.constraint_identifier(call.function)?,
-		call.arguments.as_slice(),
-	) {
-		(name @ ("int_lin_le" | "int_lin_eq"), [coefficients, terms, bound]) => {
-			linear(coefficients, terms, bound, name == "int_lin_eq")
-		}
-		("int_in", [value, set]) => {
-			let DataView::IntSet(set_view) = set.deref() else {
-				return None;
-			};
-			match value.deref() {
-				DataView::IntVar(_) => Some(Restriction::Domain {
-					variable: value.clone(),
-					allowed: set.clone(),
-				}),
-				DataView::Int(value @ IntVal::Int(_)) => Some(truth(
-					set_view
-						.intervals()
-						.any(|interval| interval.contains(&value)),
-				)),
-				_ => None,
+enum Relation {
+	Linear {
+		coefficients: Vec<i128>,
+		bound: i128,
+		equality: bool,
+	},
+	Membership(Value),
+	Constant(bool),
+}
+
+pub(crate) struct Visit {
+	pub(crate) reductions: Vec<(usize, Value)>,
+	entailed: bool,
+}
+
+impl Rule {
+	pub(crate) fn new(program: &Program, call: &Constraint) -> Option<Self> {
+		match (
+			program.constraint_identifier(call.function)?,
+			call.arguments.as_slice(),
+		) {
+			(name @ ("int_lin_le" | "int_lin_eq"), [coefficients, terms, bound]) => {
+				Self::linear(coefficients, terms, bound, name == "int_lin_eq")
 			}
+			("int_in", [value, set]) => {
+				let DataView::IntSet(set_view) = set.deref() else {
+					return None;
+				};
+				match value.deref() {
+					DataView::IntVar(_) => Some(Self {
+						variables: vec![value.clone()],
+						relation: Relation::Membership(set.clone()),
+					}),
+					DataView::Int(value @ IntVal::Int(_)) => Some(Self {
+						variables: Vec::new(),
+						relation: Relation::Constant(
+							set_view
+								.intervals()
+								.any(|interval| interval.contains(&value)),
+						),
+					}),
+					_ => None,
+				}
+			}
+			_ => None,
 		}
-		_ => None,
-	}
-}
-
-fn linear(
-	coefficients: &Value,
-	terms: &Value,
-	bound: &Value,
-	equality: bool,
-) -> Option<Restriction> {
-	let (DataView::Seq(coefficients), DataView::Seq(terms), DataView::Int(IntVal::Int(bound))) =
-		(coefficients.deref(), terms.deref(), bound.deref())
-	else {
-		return None;
-	};
-	if coefficients.len() != terms.len() {
-		return None;
 	}
 
-	let mut residual = i128::from(bound);
-	let mut variables = FxHashMap::default();
-	for (coefficient, term) in coefficients.iter().zip(terms.iter()) {
-		let DataView::Int(IntVal::Int(coefficient)) = coefficient.deref() else {
+	fn linear(coefficients: &Value, terms: &Value, bound: &Value, equality: bool) -> Option<Self> {
+		let (DataView::Seq(coefficients), DataView::Seq(terms), DataView::Int(IntVal::Int(bound))) =
+			(coefficients.deref(), terms.deref(), bound.deref())
+		else {
 			return None;
 		};
-		let coefficient = i128::from(coefficient);
-		match term.deref() {
-			DataView::Int(IntVal::Int(value)) => {
-				residual = residual.checked_sub(coefficient.checked_mul(i128::from(value))?)?;
+		if coefficients.len() != terms.len() {
+			return None;
+		}
+
+		let mut bound = i128::from(bound);
+		let mut indices = FxHashMap::default();
+		let mut entries: Vec<(Value, i128)> = Vec::new();
+		for (coefficient, term) in coefficients.iter().zip(terms.iter()) {
+			let DataView::Int(IntVal::Int(coefficient)) = coefficient.deref() else {
+				return None;
+			};
+			let coefficient = i128::from(coefficient);
+			match term.deref() {
+				DataView::Int(IntVal::Int(value)) => {
+					bound = bound.checked_sub(coefficient.checked_mul(i128::from(value))?)?;
+				}
+				DataView::IntVar(_) if coefficient != 0 => {
+					let index = *indices.entry(term.identity_key()).or_insert_with(|| {
+						let index = entries.len();
+						entries.push((term.clone(), 0));
+						index
+					});
+					entries[index].1 = entries[index].1.checked_add(coefficient)?;
+				}
+				DataView::IntVar(_) => {}
+				_ => return None,
 			}
-			DataView::IntVar(_) => {
-				let (_, sum) = variables
-					.entry(term.identity_key())
-					.or_insert_with(|| (term.clone(), 0_i128));
-				*sum = sum.checked_add(coefficient)?;
-			}
-			_ => return None,
+		}
+		let (variables, coefficients) = entries.into_iter().filter(|(_, a)| *a != 0).unzip();
+		Some(Self {
+			variables,
+			relation: Relation::Linear {
+				coefficients,
+				bound,
+				equality,
+			},
+		})
+	}
+
+	pub(crate) fn variables(&self) -> &[Value] {
+		&self.variables
+	}
+
+	pub(crate) fn visit(&self) -> Result<Visit, RuntimeErrorKind> {
+		match &self.relation {
+			Relation::Constant(true) => Ok(Visit {
+				reductions: Vec::new(),
+				entailed: true,
+			}),
+			Relation::Constant(false) => Err(RuntimeErrorKind::ConstraintFalse),
+			Relation::Membership(allowed) => Ok(Visit {
+				reductions: vec![(0, allowed.clone())],
+				// The intersection establishes membership if it succeeds.
+				entailed: true,
+			}),
+			Relation::Linear {
+				coefficients,
+				bound,
+				equality,
+			} => self.visit_linear(coefficients, *bound, *equality),
 		}
 	}
 
-	let mut variables = variables
-		.into_values()
-		.filter(|(_, coefficient)| *coefficient != 0);
-	let Some((variable, coefficient)) = variables.next() else {
-		return Some(truth(if equality {
-			residual == 0
-		} else {
-			residual >= 0
-		}));
-	};
-	if variables.next().is_some() {
-		return None;
-	}
-
-	let quotient = residual.checked_div(coefficient)?;
-	let remainder = residual.checked_rem(coefficient)?;
-	// Division truncates toward zero. A negative remainder needs a floor
-	// adjustment for positive coefficients or a ceiling adjustment for negative ones.
-	let interval = if equality {
-		if remainder != 0 {
-			return Some(Restriction::False);
+	fn visit_linear(
+		&self,
+		coefficients: &[i128],
+		bound: i128,
+		equality: bool,
+	) -> Result<Visit, RuntimeErrorKind> {
+		let mut domains = Vec::with_capacity(self.variables.len());
+		for variable in &self.variables {
+			let domain = variable.as_int_var().domain();
+			let set = domain.as_ref().unwrap_or(&INT_SET_INF).as_int_set();
+			if set.intervals().next().is_none() {
+				return Err(RuntimeErrorKind::ConstraintFalse);
+			}
+			domains.push((set.lower_bound(), set.upper_bound()));
 		}
-		let value = IntVal::from(i64::try_from(quotient).ok()?);
-		value..=value
-	} else if coefficient > 0 {
-		let upper = quotient.checked_sub(i128::from(remainder < 0))?;
-		IntVal::InfNeg..=IntVal::from(i64::try_from(upper).ok()?)
-	} else {
-		let lower = quotient.checked_add(i128::from(remainder < 0))?;
-		IntVal::from(i64::try_from(lower).ok()?)..=IntVal::InfPos
-	};
-	Some(Restriction::Domain {
-		variable,
-		allowed: once(interval).collect(),
-	})
+
+		let forward = LinearDirection::new(coefficients, &domains, bound, false);
+		let reverse = bound
+			.checked_neg()
+			.and_then(|bound| LinearDirection::new(coefficients, &domains, bound, true));
+		let minimum = forward.as_ref().and_then(LinearDirection::minimum);
+		let negated_maximum = reverse.as_ref().and_then(LinearDirection::minimum);
+		let negated_bound = bound.checked_neg();
+		if minimum.is_some_and(|sum| sum > bound)
+			|| (equality
+				&& negated_maximum
+					.zip(negated_bound)
+					.is_some_and(|(sum, b)| sum > b))
+		{
+			return Err(RuntimeErrorKind::ConstraintFalse);
+		}
+		let entailed = negated_maximum
+			.zip(negated_bound)
+			.is_some_and(|(sum, b)| sum >= b)
+			&& (!equality || minimum.is_some_and(|sum| sum >= bound));
+
+		let mut reductions = Vec::new();
+		for (index, &(old_low, old_high)) in domains.iter().enumerate() {
+			let (mut low, mut high) = (old_low, old_high);
+			for direction in forward.iter().chain(reverse.iter().filter(|_| equality)) {
+				match direction.limit(index) {
+					Some(Limit::Lower(bound)) => low = low.max(bound),
+					Some(Limit::Upper(bound)) => high = high.min(bound),
+					None => {}
+				}
+			}
+			if low > high {
+				return Err(RuntimeErrorKind::ConstraintFalse);
+			}
+			if (low, high) != (old_low, old_high) {
+				reductions.push((index, once(low..=high).collect()));
+			}
+		}
+		Ok(Visit {
+			reductions,
+			entailed,
+		})
+	}
 }
 
-fn truth(value: bool) -> Restriction {
-	if value {
-		Restriction::True
-	} else {
-		Restriction::False
+struct LinearDirection {
+	terms: Vec<(i128, Option<i128>)>,
+	finite_sum: i128,
+	unbounded_count: usize,
+	bound: i128,
+}
+
+enum Limit {
+	Lower(IntVal),
+	Upper(IntVal),
+}
+
+impl LinearDirection {
+	fn new(
+		coefficients: &[i128],
+		domains: &[(IntVal, IntVal)],
+		bound: i128,
+		negate: bool,
+	) -> Option<Self> {
+		let mut direction = Self {
+			terms: Vec::with_capacity(coefficients.len()),
+			finite_sum: 0,
+			unbounded_count: 0,
+			bound,
+		};
+		for (&a, &(low, high)) in coefficients.iter().zip(domains) {
+			let a = if negate { a.checked_neg()? } else { a };
+			let endpoint = if a > 0 { low } else { high };
+			let contribution = match endpoint {
+				IntVal::Int(value) => {
+					let product = a.checked_mul(i128::from(value))?;
+					direction.finite_sum = direction.finite_sum.checked_add(product)?;
+					Some(product)
+				}
+				IntVal::InfNeg if a > 0 => {
+					direction.unbounded_count += 1;
+					None
+				}
+				IntVal::InfPos if a < 0 => {
+					direction.unbounded_count += 1;
+					None
+				}
+				_ => return None,
+			};
+			direction.terms.push((a, contribution));
+		}
+		Some(direction)
 	}
+
+	fn minimum(&self) -> Option<i128> {
+		(self.unbounded_count == 0).then_some(self.finite_sum)
+	}
+
+	fn limit(&self, index: usize) -> Option<Limit> {
+		let (coefficient, contribution) = self.terms[index];
+		let other_terms = match (self.unbounded_count, contribution) {
+			(0, Some(value)) => self.finite_sum.checked_sub(value)?,
+			(1, None) => self.finite_sum,
+			_ => return None,
+		};
+		let residual = self.bound.checked_sub(other_terms)?;
+		let quotient = residual.checked_div(coefficient)?;
+		// Division truncates toward zero. Round toward the allowed side of the bound.
+		let adjust = i128::from(residual.checked_rem(coefficient)? < 0);
+		if coefficient > 0 {
+			let bound = i64::try_from(quotient.checked_sub(adjust)?).ok()?;
+			Some(Limit::Upper(bound.into()))
+		} else {
+			let bound = i64::try_from(quotient.checked_add(adjust)?).ok()?;
+			Some(Limit::Lower(bound.into()))
+		}
+	}
+}
+
+pub(crate) fn apply(
+	rule: &Rule,
+	visit: Visit,
+	mut intersect: impl FnMut(&Value, &Value) -> Result<(), RuntimeErrorKind>,
+) -> Result<(), RuntimeErrorKind> {
+	for (index, allowed) in visit.reductions {
+		intersect(&rule.variables[index], &allowed)?;
+	}
+	Ok(())
+}
+
+pub(crate) fn drain(
+	rules: &[Rule],
+	mut intersect: impl FnMut(&Value, &Value) -> Result<bool, RuntimeErrorKind>,
+) -> Result<Vec<bool>, RuntimeErrorKind> {
+	let mut watchers = FxHashMap::<_, Vec<usize>>::default();
+	for (index, rule) in rules.iter().enumerate() {
+		for variable in rule.variables() {
+			watchers
+				.entry(variable.identity_key())
+				.or_default()
+				.push(index);
+		}
+	}
+	let mut ready: VecDeque<_> = (0..rules.len()).collect();
+	let mut queued = vec![true; rules.len()];
+	let mut entailed = vec![false; rules.len()];
+	while let Some(index) = ready.pop_front() {
+		queued[index] = false;
+		let rule = &rules[index];
+		let visit = rule.visit()?;
+		entailed[index] = visit.entailed;
+		apply(rule, visit, |variable, allowed| {
+			if intersect(variable, allowed)? {
+				for &watcher in &watchers[&variable.identity_key()] {
+					if !queued[watcher] && !entailed[watcher] {
+						queued[watcher] = true;
+						ready.push_back(watcher);
+					}
+				}
+			}
+			Ok(())
+		})?;
+	}
+	Ok(entailed)
 }

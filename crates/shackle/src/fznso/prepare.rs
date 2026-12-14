@@ -13,6 +13,12 @@ pub(super) fn prepare(
 ) -> Result<Option<Adapter>> {
 	let mut seen = FxHashSet::default();
 	loop {
+		if let Err(err) = interpreter.finalise_enabled_propagation() {
+			if matches!(err.kind, RuntimeErrorKind::ConstraintFalse) {
+				return Ok(None);
+			}
+			return Err(runtime_error(err));
+		}
 		interpreter
 			.nanozinc_mut()
 			.complete_delayed_constraints(|call| dispatch::signature(caps, ir, call).is_some());
@@ -79,6 +85,44 @@ mod tests {
 			caps.constraints.push(("global".into(), vec![vb]));
 		}
 		caps
+	}
+
+	#[test]
+	fn propagation_disposes_of_an_entailed_call_emitted_by_a_delayed_body() {
+		let ir = program(
+			r#"
+			predicate fzn_int_lin_le(list of int: a, list of var int: xs, int: b)
+				:: mzn_delayed = abort("missing native linear inequality");
+			predicate limit(var int: x) :: mzn_delayed = fzn_int_lin_le([1], [x], 4);
+			var {1, 2, 3, 4, 5}: x :: output;
+			constraint limit(x);
+			"#,
+		);
+		let caps = Capabilities {
+			decisions: vec![Type::new(TypeBase::FznsoTypeBaseInt).decision(true)],
+			..Default::default()
+		};
+
+		let mut unoptimised = Interpreter::new(&ir);
+		unoptimised.run().unwrap();
+		let error = prepare(&mut unoptimised, &ir, &caps).err().unwrap();
+		assert!(
+			error
+				.to_string()
+				.contains("missing native linear inequality")
+		);
+
+		let mut optimised = Interpreter::new(&ir);
+		optimised.enable_propagation();
+		optimised.run().unwrap();
+		let adapter = prepare(&mut optimised, &ir, &caps).unwrap().unwrap();
+		assert_eq!(adapter.model.constraint_len(), 0);
+		assert_eq!(adapter.model.decision_len(), 1);
+		let x = &adapter.solution_variables[0].variable;
+		let shackle_runtime::DataView::IntVar(x) = x.deref() else {
+			panic!("expected an integer solution variable");
+		};
+		assert_eq!(x.domain().unwrap().as_int_set().upper_bound(), 4.into());
 	}
 
 	#[test]

@@ -154,6 +154,9 @@ impl Program {
 			}
 		}
 		let mut interpreter = Interpreter::new(&ir);
+		if self.nanozinc_propagation {
+			interpreter.enable_propagation();
+		}
 		self.bind_runtime_inputs(&ir, &mut interpreter)
 			.map_err(|e| match e {
 				crate::WriteError::Data(err) => err,
@@ -168,6 +171,7 @@ impl Program {
 		let Some(adapter) = prepare::prepare(&mut interpreter, &ir, &caps)? else {
 			return Ok(Status::Infeasible);
 		};
+		interpreter.disable_propagation();
 		let optimising = !adapter.model.objective_ident().is_empty();
 		let mut options = Vec::new();
 		if self.free_search || adapter.model.objective_annotation_len() > 0 {

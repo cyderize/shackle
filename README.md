@@ -40,6 +40,9 @@ select the NanoZinc target. It accepts DZN or JSON data files:
 MZN_STDLIB_DIR=/path/to/share/minizinc cargo run -p shackle-cli -- compile --target nzn path/to/model.mzn path/to/data.dzn
 ```
 
+Add `--propagate` to try experimental domain propagation with the NanoZinc target. The option also applies
+to `solve --target nzn` with FZnSO. Library callers can opt in with `Program::with_nanozinc_propagation(true)`.
+
 The FZnSO Cargo dependency tracks `main` while the interface is being developed.
 Run `cargo update -p fznso` to refresh it, and use solver libraries built for the
 same interface. We will pin a revision once the interface is finalised.

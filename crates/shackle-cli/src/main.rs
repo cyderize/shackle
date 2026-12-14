@@ -163,6 +163,7 @@ impl Solve {
 			.with_statistics(self.statistics)
 			.with_all_solutions(self.all_solutions)
 			.with_free_search(self.free_search)
+			.with_nanozinc_propagation(self.base.propagate)
 			.with_minizinc_args(self.minizinc_args.clone());
 
 		// Run resulting program and show results
@@ -275,6 +276,7 @@ mod tests {
 			globals_dir: None,
 			files: files.iter().map(PathBuf::from).collect(),
 			target: CompileTargetFlag::MiniZinc,
+			propagate: false,
 		}
 	}
 
@@ -338,6 +340,7 @@ mod tests {
 			globals_dir: None,
 			files: vec![PathBuf::from("model.mzn")],
 			target: CompileTargetFlag::MiniZinc,
+			propagate: false,
 		};
 
 		assert!(compile.solver().is_ok());
@@ -650,12 +653,18 @@ pub struct Compile {
 	/// Compilation target
 	#[arg(long, default_value = "microzinc")]
 	target: CompileTargetFlag,
+	/// Enable experimental domain propagation (NanoZinc target only)
+	#[arg(long)]
+	propagate: bool,
 }
 
 impl Compile {
 	/// Sort through the files in the command line arguments and split the model
 	/// from the data
 	pub fn sort_files(&self) -> Result<(PathBuf, Vec<PathBuf>)> {
+		if self.propagate && self.target != CompileTargetFlag::NanoZinc {
+			return Err(Report::msg("--propagate requires --target nanozinc"));
+		}
 		sort_files(&self.files)
 	}
 
@@ -689,7 +698,9 @@ impl Compile {
 		let mut model = Model::from_file(model);
 		model.set_globals_directory(self.globals_dir.clone());
 		model.set_target(self.target.into());
-		let mut prg = model.compile(&slv)?;
+		let mut prg = model
+			.compile(&slv)?
+			.with_nanozinc_propagation(self.propagate);
 		prg.add_data_files(data.iter().map(|f| f.deref()))?;
 		let mut output = Vec::new();
 		prg.write(&mut output).into_diagnostic()?;

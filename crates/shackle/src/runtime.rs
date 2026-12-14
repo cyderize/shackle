@@ -236,13 +236,19 @@ impl Program {
 		let ir = shackle_ir::Program::lower_from_mir(&self.db);
 		let mut interpreter = Interpreter::new(&ir);
 		self.bind_runtime_inputs(&ir, &mut interpreter)?;
-		interpreter.run().map_err(|err| {
-			let mut message = err.to_string();
-			for location in &err.stack_trace {
-				message.push_str(&format!("\n  at {location}"));
-			}
-			WriteError::Runtime { message }
-		})?;
+		if self.nanozinc_propagation {
+			interpreter.enable_propagation();
+		}
+		interpreter
+			.run()
+			.and_then(|()| interpreter.finalise_enabled_propagation())
+			.map_err(|err| {
+				let mut message = err.to_string();
+				for location in &err.stack_trace {
+					message.push_str(&format!("\n  at {location}"));
+				}
+				WriteError::Runtime { message }
+			})?;
 		Ok(interpreter.nanozinc_mut().print(&ir))
 	}
 }

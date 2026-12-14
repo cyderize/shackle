@@ -230,6 +230,20 @@ impl<'a> Interpreter<'a> {
 		self.propagation = PropagationMode::All;
 	}
 
+	/// Suspend propagation at posting, for example during solution output evaluation.
+	pub fn disable_propagation(&mut self) {
+		self.propagation = PropagationMode::Disabled;
+	}
+
+	/// Finalise the current propagation mode between evaluations.
+	pub fn finalise_enabled_propagation(&mut self) -> Result<(), RuntimeError> {
+		match self.propagation {
+			PropagationMode::Disabled => Ok(()),
+			PropagationMode::Roots => self.finalise_root_propagation(),
+			PropagationMode::All => self.finalise_propagation(),
+		}
+	}
+
 	/// Propagate supported constraints in root and shared definition groups.
 	///
 	/// Call between evaluations or delayed batches. Shared defining constraints

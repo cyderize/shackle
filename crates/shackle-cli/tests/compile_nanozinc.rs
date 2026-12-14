@@ -2,6 +2,35 @@
 use std::{fs, process::Command};
 
 #[test]
+fn compile_nanozinc_propagates_only_when_requested() {
+	let dir = tempfile::tempdir().unwrap();
+	let model = dir.path().join("model.mzn");
+	fs::write(&model, "var 1..10: x; constraint x < 5; solve satisfy;").unwrap();
+
+	for propagate in [false, true] {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_shackle"));
+		command.args(["compile", "--target", "nzn"]);
+		if propagate {
+			command.arg("--propagate");
+		}
+		let result = command.arg(&model).output().unwrap();
+		assert!(
+			result.status.success(),
+			"{}",
+			String::from_utf8_lossy(&result.stderr)
+		);
+		let output = fs::read_to_string(model.with_extension("shackle.nzn")).unwrap();
+		if propagate {
+			assert!(output.contains("var 1..4:"), "{output}");
+			assert!(!output.contains("constraint fzn_int_lin_le"), "{output}");
+		} else {
+			assert!(output.contains("var 1..10:"), "{output}");
+			assert!(output.contains("constraint fzn_int_lin_le"), "{output}");
+		}
+	}
+}
+
+#[test]
 fn compile_data_in_both_formats() {
 	let dir = tempfile::tempdir().unwrap();
 	let model = dir.path().join("model.mzn");

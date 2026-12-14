@@ -239,7 +239,55 @@ impl NanoZinc {
 		for (owner, ids) in owners.into_iter().zip(removals) {
 			owner.group.remove_occurrences(&ids);
 		}
+		if include_definitions {
+			self.release_redundant_integer_roots(program);
+		}
 		Ok(())
+	}
+
+	fn release_redundant_integer_roots(&mut self, program: &shackle_ir::Program) {
+		let mut candidates: Vec<_> = self
+			.retained_domains
+			.iter()
+			.filter_map(|(&key, variable)| match variable.deref() {
+				DataView::IntVar(var) => Some((var.ident(), key)),
+				_ => None,
+			})
+			.collect();
+		candidates.sort_unstable();
+		for (_, key) in candidates {
+			if self
+				.retained_domains
+				.get(&key)
+				.is_some_and(|variable| self.redundant_integer_root(program, variable))
+			{
+				let _ = self.retained_domains.remove(&key);
+			}
+		}
+	}
+
+	fn redundant_integer_root(&self, program: &shackle_ir::Program, variable: &Value) -> bool {
+		let Some(retained) = variable.as_int_var().domain() else {
+			return false;
+		};
+		let Some(group) = variable.defining_constraints() else {
+			return false;
+		};
+		// Clearing the last root can collect this group. Begin with a group whose
+		// only retained restriction can be on this one output.
+		if !matches!(group.outputs().as_slice(), [output] if output.same_identity(variable))
+			|| !group.retained_inputs().is_empty()
+		{
+			return false;
+		}
+		let mut occurrences = group.occurrences();
+		let Some(entry) = occurrences.next() else {
+			return false;
+		};
+		occurrences.next().is_none()
+			&& self
+				.propagation_rule(program, &entry.call)
+				.is_some_and(|rule| rule.independently_limits(variable, &retained))
 	}
 
 	fn propagation_rule(&self, program: &shackle_ir::Program, call: &Constraint) -> Option<Rule> {
@@ -277,7 +325,7 @@ impl NanoZinc {
 				if domain == narrowed_set {
 					return Ok(None);
 				}
-				variable.set_domain(narrowed.clone());
+				variable.set_propagated_domain(narrowed.clone());
 				Ok(Some((previous, narrowed)))
 			}
 			DataView::BoolVar(mut variable) => {

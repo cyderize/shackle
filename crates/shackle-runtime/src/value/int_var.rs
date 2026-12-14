@@ -4,7 +4,7 @@ use crate::{
 	Value,
 	error::ValueError,
 	nanozinc::DefiningConstraints,
-	value::{DataView, InitEmpty, ValType, define_var_ref, value_storage},
+	value::{DataView, INT_SET_INF, InitEmpty, ValType, define_var_ref, value_storage},
 };
 
 /// Flattened integer variable
@@ -12,6 +12,8 @@ use crate::{
 pub struct IntVar {
 	ident: u64,
 	domain: Option<Value>,
+	// Stored on the first propagation update, while the declaration is still available.
+	declared_domain: Option<Value>,
 	alias: Option<Value>,
 	defining_constraints: DefiningConstraints,
 	in_solution: bool,
@@ -44,11 +46,27 @@ impl IntVar {
 	/// Set the domain of the variable.
 	pub fn set_domain(&mut self, domain: Value) {
 		self.domain = Some(domain);
+		self.declared_domain = None;
 	}
 
 	/// Clear the domain of the variable.
 	pub fn clear_domain(&mut self) {
 		self.domain = None;
+		self.declared_domain = None;
+	}
+
+	pub(crate) fn declared_domain(&self) -> Option<Value> {
+		self.declared_domain
+			.as_ref()
+			.or(self.domain.as_ref())
+			.cloned()
+	}
+
+	pub(crate) fn set_propagated_domain(&mut self, domain: Value) {
+		if self.declared_domain.is_none() {
+			self.declared_domain = Some(self.domain.clone().unwrap_or_else(|| INT_SET_INF.clone()));
+		}
+		self.domain = Some(domain);
 	}
 
 	/// Whether the variable is fixed
@@ -79,6 +97,9 @@ impl IntVar {
 	pub(super) fn take_dead_contents(&mut self) -> Vec<Value> {
 		let mut values = Vec::new();
 		if let Some(value) = self.domain.take() {
+			values.push(value);
+		}
+		if let Some(value) = self.declared_domain.take() {
 			values.push(value);
 		}
 		if let Some(value) = self.alias.take() {
@@ -146,6 +167,7 @@ impl Value {
 				[std::sync::Mutex::new(IntVar {
 					ident,
 					domain: Some(domain),
+					declared_domain: None,
 					alias: None,
 					defining_constraints: DefiningConstraints::default(),
 					in_solution: false,

@@ -542,3 +542,69 @@ fn boolean_clause_propagation_rejects_an_empty_clause() {
 		crate::RuntimeErrorKind::ConstraintFalse
 	);
 }
+
+#[test]
+fn root_release_uses_declared_domains_instead_of_back_propagated_bounds() {
+	for (input_max, expect_root) in [(4, false), (10, true)] {
+		let ir = root_propagation_program(&format!(
+			r#"
+			function var int: increment(var int: x) :: promise_total = let {{
+				var 2..11: y;
+				constraint fzn_int_lin_eq([1, -1], [y, x], 1);
+			}} in y;
+			var 1..{input_max}: x;
+			var int: y = increment(x);
+			constraint fzn_int_lin_le([1], [y], 5);
+			solve satisfy;
+			"#
+		));
+		let mut interpreter = interpreter(&ir);
+		interpreter.enable_propagation();
+		interpreter.run().unwrap();
+		let output = interpreter.nanozinc().declarations()[1].clone();
+		interpreter.finalise_propagation().unwrap();
+		if !expect_root {
+			assert!(
+				!output.is_alive(),
+				"redundant root kept the unused definition alive"
+			);
+			continue;
+		}
+		let declarations = interpreter.nanozinc().declarations();
+		let x = declarations[0].upgrade().unwrap();
+		let y = output
+			.upgrade()
+			.expect("circular proof must retain the output");
+		assert_eq!(
+			x.as_int_var().domain().unwrap().as_int_set().upper_bound(),
+			4.into()
+		);
+		assert_eq!(
+			y.as_int_var().domain().unwrap().as_int_set().upper_bound(),
+			5.into()
+		);
+		assert!(interpreter.nanozinc_mut().release_domain(&y));
+	}
+}
+
+#[test]
+fn root_release_checks_holes_in_the_retained_domain() {
+	let ir = root_propagation_program(
+		r#"
+		function var int: increment(var int: x) :: promise_total = let {
+			var 2..4: y;
+			constraint fzn_int_lin_eq([1, -1], [y, x], 1);
+		} in y;
+		var 1..3: x;
+		var int: y = increment(x);
+		constraint fzn_int_in(y, {2, 4});
+		solve satisfy;
+		"#,
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_propagation();
+	interpreter.run().unwrap();
+	interpreter.finalise_propagation().unwrap();
+	let y = interpreter.nanozinc().declarations()[1].upgrade().unwrap();
+	assert!(interpreter.nanozinc_mut().release_domain(&y));
+}

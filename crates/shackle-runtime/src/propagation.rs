@@ -171,8 +171,48 @@ impl Rule {
 				coefficients,
 				bound,
 				equality,
-			} => self.visit_linear(coefficients, *bound, *equality),
+			} => {
+				let domains = self
+					.variables
+					.iter()
+					.map(|variable| variable.as_int_var().domain());
+				Self::visit_linear(coefficients, *bound, *equality, domains)
+			}
 		}
+	}
+
+	/// Prove the retained domain from one functional constraint and declarations alone.
+	pub(crate) fn independently_limits(&self, variable: &Value, retained: &Value) -> bool {
+		let Relation::Linear {
+			coefficients,
+			bound,
+			equality: true,
+		} = &self.relation
+		else {
+			return false;
+		};
+		let Some(index) = self
+			.variables
+			.iter()
+			.position(|arg| arg.same_identity(variable))
+		else {
+			return false;
+		};
+		let domains = self
+			.variables
+			.iter()
+			.map(|variable| variable.as_int_var().declared_domain());
+		let Ok(visit) = Self::visit_linear(coefficients, *bound, true, domains) else {
+			return false;
+		};
+		let declared = variable.as_int_var().declared_domain();
+		let declared = declared.as_ref().unwrap_or(&INT_SET_INF);
+		let implied: Value = match visit.reductions.iter().find(|(target, _)| *target == index) {
+			Some((_, bound)) => declared.as_int_set().intersect(&bound.as_int_set()),
+			None => declared.clone(),
+		};
+		let implied = implied.as_int_set();
+		implied.intervals().next().is_some() && implied.subset(&retained.as_int_set())
 	}
 
 	fn visit_clause(&self, polarities: &[bool]) -> Result<Visit, RuntimeErrorKind> {
@@ -207,25 +247,24 @@ impl Rule {
 	}
 
 	fn visit_linear(
-		&self,
 		coefficients: &[i128],
 		bound: i128,
 		equality: bool,
+		domains: impl Iterator<Item = Option<Value>>,
 	) -> Result<Visit, RuntimeErrorKind> {
-		let mut domains = Vec::with_capacity(self.variables.len());
-		for variable in &self.variables {
-			let domain = variable.as_int_var().domain();
+		let mut bounds = Vec::with_capacity(coefficients.len());
+		for domain in domains {
 			let set = domain.as_ref().unwrap_or(&INT_SET_INF).as_int_set();
 			if set.intervals().next().is_none() {
 				return Err(RuntimeErrorKind::ConstraintFalse);
 			}
-			domains.push((set.lower_bound(), set.upper_bound()));
+			bounds.push((set.lower_bound(), set.upper_bound()));
 		}
 
-		let forward = LinearDirection::new(coefficients, &domains, bound, false);
+		let forward = LinearDirection::new(coefficients, &bounds, bound, false);
 		let reverse = bound
 			.checked_neg()
-			.and_then(|bound| LinearDirection::new(coefficients, &domains, bound, true));
+			.and_then(|bound| LinearDirection::new(coefficients, &bounds, bound, true));
 		let minimum = forward.as_ref().and_then(LinearDirection::minimum);
 		let negated_maximum = reverse.as_ref().and_then(LinearDirection::minimum);
 		let negated_bound = bound.checked_neg();
@@ -243,7 +282,7 @@ impl Rule {
 			&& (!equality || minimum.is_some_and(|sum| sum >= bound));
 
 		let mut reductions = Vec::new();
-		for (index, &(old_low, old_high)) in domains.iter().enumerate() {
+		for (index, &(old_low, old_high)) in bounds.iter().enumerate() {
 			let (mut low, mut high) = (old_low, old_high);
 			for direction in forward.iter().chain(reverse.iter().filter(|_| equality)) {
 				match direction.limit(index) {

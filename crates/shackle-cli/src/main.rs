@@ -163,7 +163,7 @@ impl Solve {
 			.with_statistics(self.statistics)
 			.with_all_solutions(self.all_solutions)
 			.with_free_search(self.free_search)
-			.with_nanozinc_propagation(self.base.propagate)
+			.with_nanozinc_propagation(!self.base.no_propagate)
 			.with_minizinc_args(self.minizinc_args.clone());
 
 		// Run resulting program and show results
@@ -277,6 +277,7 @@ mod tests {
 			files: files.iter().map(PathBuf::from).collect(),
 			target: CompileTargetFlag::MiniZinc,
 			propagate: false,
+			no_propagate: false,
 		}
 	}
 
@@ -341,6 +342,7 @@ mod tests {
 			files: vec![PathBuf::from("model.mzn")],
 			target: CompileTargetFlag::MiniZinc,
 			propagate: false,
+			no_propagate: false,
 		};
 
 		assert!(compile.solver().is_ok());
@@ -376,6 +378,24 @@ mod tests {
 			};
 			assert_eq!(solve.free_search, expected);
 		}
+	}
+
+	#[test]
+	fn solve_accepts_no_propagate_for_nanozinc() {
+		let cli = Cli::try_parse_from([
+			"shackle",
+			"solve",
+			"--target",
+			"nzn",
+			"--no-propagate",
+			"model.mzn",
+		])
+		.unwrap();
+		let SubCommand::Solve(solve) = cli.subcmd else {
+			panic!("expected solve");
+		};
+		assert!(solve.base.no_propagate);
+		assert!(solve.base.sort_files().is_ok());
 	}
 
 	#[test]
@@ -653,9 +673,12 @@ pub struct Compile {
 	/// Compilation target
 	#[arg(long, default_value = "microzinc")]
 	target: CompileTargetFlag,
-	/// Enable experimental domain propagation (NanoZinc target only)
-	#[arg(long)]
+	/// Explicitly enable domain propagation (the default for NanoZinc)
+	#[arg(long, conflicts_with = "no_propagate")]
 	propagate: bool,
+	/// Disable domain propagation for NanoZinc
+	#[arg(long)]
+	no_propagate: bool,
 }
 
 impl Compile {
@@ -664,6 +687,9 @@ impl Compile {
 	pub fn sort_files(&self) -> Result<(PathBuf, Vec<PathBuf>)> {
 		if self.propagate && self.target != CompileTargetFlag::NanoZinc {
 			return Err(Report::msg("--propagate requires --target nanozinc"));
+		}
+		if self.no_propagate && self.target != CompileTargetFlag::NanoZinc {
+			return Err(Report::msg("--no-propagate requires --target nanozinc"));
 		}
 		sort_files(&self.files)
 	}
@@ -700,7 +726,7 @@ impl Compile {
 		model.set_target(self.target.into());
 		let mut prg = model
 			.compile(&slv)?
-			.with_nanozinc_propagation(self.propagate);
+			.with_nanozinc_propagation(!self.no_propagate);
 		prg.add_data_files(data.iter().map(|f| f.deref()))?;
 		let mut output = Vec::new();
 		prg.write(&mut output).into_diagnostic()?;

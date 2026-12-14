@@ -2,16 +2,20 @@
 use std::{fs, process::Command};
 
 #[test]
-fn compile_nanozinc_propagates_only_when_requested() {
+fn compile_nanozinc_propagates_by_default_and_can_disable_it() {
 	let dir = tempfile::tempdir().unwrap();
 	let model = dir.path().join("model.mzn");
 	fs::write(&model, "var 1..10: x; constraint x < 5; solve satisfy;").unwrap();
 
-	for propagate in [false, true] {
+	for (option, propagate) in [
+		(None, true),
+		(Some("--propagate"), true),
+		(Some("--no-propagate"), false),
+	] {
 		let mut command = Command::new(env!("CARGO_BIN_EXE_shackle"));
 		command.args(["compile", "--target", "nzn"]);
-		if propagate {
-			command.arg("--propagate");
+		if let Some(option) = option {
+			command.arg(option);
 		}
 		let result = command.arg(&model).output().unwrap();
 		assert!(
@@ -47,7 +51,7 @@ fn compile_data_in_both_formats() {
 		let data_path = dir.path().join(filename);
 		fs::write(&data_path, data).unwrap();
 		let result = Command::new(env!("CARGO_BIN_EXE_shackle"))
-			.args(["compile", "--target", target])
+			.args(["compile", "--target", target, "--no-propagate"])
 			.arg(&model)
 			.arg(&data_path)
 			.output()
@@ -162,7 +166,7 @@ fn compile_model_and_data_defined_enums() {
 		fs::write(&model, source).unwrap();
 		fs::write(&data, contents).unwrap();
 		let result = Command::new(env!("CARGO_BIN_EXE_shackle"))
-			.args(["compile", "--target", "nzn"])
+			.args(["compile", "--target", "nzn", "--no-propagate"])
 			.arg(&model)
 			.arg(&data)
 			.output()
@@ -186,6 +190,10 @@ fn compile_model_and_data_defined_enums() {
 }
 
 fn compile_nanozinc_source(source: &str, data: &str) -> String {
+	compile_nanozinc_with_args(source, data, &[])
+}
+
+fn compile_nanozinc_with_args(source: &str, data: &str, args: &[&str]) -> String {
 	let dir = tempfile::tempdir().unwrap();
 	let model = dir.path().join("model.mzn");
 	let input = dir.path().join("data.json");
@@ -193,6 +201,7 @@ fn compile_nanozinc_source(source: &str, data: &str) -> String {
 	fs::write(&input, data).unwrap();
 	let result = Command::new(env!("CARGO_BIN_EXE_shackle"))
 		.args(["compile", "--target", "nzn"])
+		.args(args)
 		.arg(&model)
 		.arg(&input)
 		.output()
@@ -295,11 +304,12 @@ fn compile_promise_total_boolean_preserves_parameter_result() {
 
 #[test]
 fn compile_promise_total_predicate_in_root_context() {
-	let output = compile_nanozinc_source(
+	let output = compile_nanozinc_with_args(
 		"predicate foo(var bool: x) :: promise_total =
 			let { var bool: y; constraint y <-> x; } in y;
 		var bool: x; constraint foo(x); solve satisfy;",
 		"{}",
+		&["--no-propagate"],
 	);
 	// The root call must retain both the local definition and the assertion of its result.
 	assert!(
@@ -319,7 +329,7 @@ fn compile_promise_total_predicate_in_root_context() {
 
 #[test]
 fn compile_nested_promise_total_predicates_preserves_value_definitions() {
-	let output = compile_nanozinc_source(
+	let output = compile_nanozinc_with_args(
 		"predicate identity(var bool: x) :: promise_total =
 			let { var bool: y; constraint y <-> x; } in y;
 		predicate outer(var bool: x) :: promise_total =
@@ -327,6 +337,7 @@ fn compile_nested_promise_total_predicates_preserves_value_definitions() {
 		var bool: x; var bool: r = identity(x);
 		constraint outer(x); constraint r; solve satisfy;",
 		"{}",
+		&["--no-propagate"],
 	);
 	// Root assertions remain posted while nested value calls keep their defining group.
 	assert!(
@@ -354,10 +365,11 @@ fn compile_nested_promise_total_predicates_preserves_value_definitions() {
 
 #[test]
 fn compile_variable_boolean_conditional_in_root_context() {
-	let output = compile_nanozinc_source(
+	let output = compile_nanozinc_with_args(
 		"var bool: b; var bool: x; var bool: y;
 		constraint if b then x else y endif; solve satisfy;",
 		"{}",
+		&["--no-propagate"],
 	);
 	// The conditional selects a branch and its result is asserted.
 	assert!(

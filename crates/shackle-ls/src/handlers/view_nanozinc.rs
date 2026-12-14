@@ -105,7 +105,9 @@ mod tests {
 
 	#[test]
 	fn renders_model_and_reports_missing_data() {
-		let output = view("var 1..3: x; solve satisfy;", None);
+		let output = view("var 1..10: x; constraint x < 5; solve satisfy;", None);
+		assert!(output.contains("var 1..4:"), "{output}");
+		assert!(!output.contains("constraint fzn_int_lin_le"), "{output}");
 		assert!(output.contains("solve satisfy;"), "{output}");
 		let error = view("int: n; var 1..n: x; solve satisfy;", None);
 		assert!(error.contains("NanoZinc generation failed"), "{error}");
@@ -119,7 +121,8 @@ mod tests {
 			let path = dir.path().join(name);
 			std::fs::write(&path, contents).unwrap();
 			let result = view(model, Some(crate::utils::path_to_uri(&path)));
-			assert!(result.contains("[_X_INTRODUCED_0, 4]"), "{result}");
+			assert!(result.contains("var ..4:"), "{result}");
+			assert!(!result.contains("constraint fzn_int_lin_le"), "{result}");
 			assert!(result.contains("solve satisfy;"), "{result}");
 		}
 		let path = dir.path().join("invalid.dzn");

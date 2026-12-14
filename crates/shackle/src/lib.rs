@@ -192,7 +192,7 @@ impl Model {
 			enable_stats: false,
 			all_solutions: false,
 			free_search: false,
-			nanozinc_propagation: false,
+			nanozinc_propagation: true,
 			time_limit: None,
 			minizinc_args: Vec::new(),
 			target,
@@ -580,7 +580,7 @@ impl Program {
 		self
 	}
 
-	/// Use experimental domain propagation for NanoZinc compilation and solving.
+	/// Set domain propagation for NanoZinc compilation and solving. Enabled by default.
 	pub fn with_nanozinc_propagation(mut self, enabled: bool) -> Self {
 		self.nanozinc_propagation = enabled;
 		self

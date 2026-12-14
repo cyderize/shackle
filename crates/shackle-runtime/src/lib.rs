@@ -207,7 +207,7 @@ impl<'a> Interpreter<'a> {
 		&mut self.nanozinc
 	}
 
-	/// Enable direct propagation for supported integer root constraints.
+	/// Enable direct propagation for supported root constraints.
 	///
 	/// Call this during model construction. Finalise the model explicitly with
 	/// [`Self::finalise_root_propagation`] before handing it to a solver.
@@ -215,14 +215,14 @@ impl<'a> Interpreter<'a> {
 		self.propagation = PropagationMode::Roots;
 	}
 
-	/// Propagate supported integer root constraints to a fixpoint after evaluation.
+	/// Propagate supported root constraints to a fixpoint after evaluation.
 	///
 	/// Remove entailed occurrences after retaining their domain restrictions.
 	pub fn finalise_root_propagation(&mut self) -> Result<(), RuntimeError> {
 		self.finalise_propagation_mode(false)
 	}
 
-	/// Enable immediate propagation of supported integer constraints in all posting scopes.
+	/// Enable immediate propagation of supported constraints in all posting scopes.
 	///
 	/// Each supported post runs only its own propagator. Call [`Self::finalise_propagation`]
 	/// after evaluation to process transitive deductions.
@@ -230,7 +230,7 @@ impl<'a> Interpreter<'a> {
 		self.propagation = PropagationMode::All;
 	}
 
-	/// Propagate supported integer constraints in root and shared definition groups.
+	/// Propagate supported constraints in root and shared definition groups.
 	///
 	/// Call between evaluations or delayed batches. Shared defining constraints
 	/// with external proof inputs are retained.

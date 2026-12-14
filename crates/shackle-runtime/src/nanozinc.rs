@@ -247,33 +247,52 @@ impl NanoZinc {
 		rule.variables()
 			.iter()
 			.all(|variable| {
-				let id = variable.as_int_var().ident();
+				let id = match variable.deref() {
+					DataView::IntVar(var) => var.ident(),
+					DataView::BoolVar(var) => var.ident(),
+					_ => unreachable!("a propagator can only watch decision variables"),
+				};
 				self.declares(id, variable)
 			})
 			.then_some(rule)
 	}
 
 	fn apply_reduction(variable: &Value, allowed: &Value) -> Result<bool, RuntimeErrorKind> {
-		Self::intersect_int_domain(variable, allowed).map(|change| change.is_some())
+		Self::intersect_domain(variable, allowed).map(|change| change.is_some())
 	}
 
-	fn intersect_int_domain(
+	fn intersect_domain(
 		variable: &Value,
 		allowed: &Value,
 	) -> Result<Option<(Option<Value>, Value)>, RuntimeErrorKind> {
-		let mut variable = variable.as_int_var();
-		let previous = variable.domain();
-		let domain = previous.as_ref().unwrap_or(&INT_SET_INF).as_int_set();
-		let narrowed: Value = domain.intersect(&allowed.as_int_set());
-		let narrowed_set = narrowed.as_int_set();
-		if narrowed_set.intervals().next().is_none() {
-			return Err(RuntimeErrorKind::ConstraintFalse);
+		match variable.deref() {
+			DataView::IntVar(mut variable) => {
+				let previous = variable.domain();
+				let domain = previous.as_ref().unwrap_or(&INT_SET_INF).as_int_set();
+				let narrowed: Value = domain.intersect(&allowed.as_int_set());
+				let narrowed_set = narrowed.as_int_set();
+				if narrowed_set.intervals().next().is_none() {
+					return Err(RuntimeErrorKind::ConstraintFalse);
+				}
+				if domain == narrowed_set {
+					return Ok(None);
+				}
+				variable.set_domain(narrowed.clone());
+				Ok(Some((previous, narrowed)))
+			}
+			DataView::BoolVar(mut variable) => {
+				let required = allowed.as_int() == 1.into();
+				match variable.domain() {
+					Some(current) if current == required => Ok(None),
+					Some(_) => Err(RuntimeErrorKind::ConstraintFalse),
+					None => {
+						variable.set_domain(required);
+						Ok(Some((None, allowed.clone())))
+					}
+				}
+			}
+			_ => unreachable!("a propagator can only narrow decision variables"),
 		}
-		if domain == narrowed_set {
-			return Ok(None);
-		}
-		variable.set_domain(narrowed.clone());
-		Ok(Some((previous, narrowed)))
 	}
 
 	/// Push a new pending NanoZinc context onto the stack

@@ -254,6 +254,7 @@ fn root_propagation_program(constraints: &str) -> shackle_ir::Program {
 		include "fzn_int_lin_le.mzn";
 		include "fzn_int_lin_eq.mzn";
 		include "fzn_int_in.mzn";
+		include "fzn_bool_clause.mzn";
 		{constraints}
 		"#
 	));
@@ -506,4 +507,38 @@ fn shared_propagation_in_delayed_captures_is_visible_to_later_bodies() {
 	interpreter.evaluate_delayed_constraints().unwrap();
 	let printed = interpreter.nanozinc_mut().print(&ir);
 	assert!(printed.contains("constraint observed(4)"), "{printed}");
+}
+
+#[test]
+fn boolean_clause_propagation_wakes_a_clause_and_fixes_the_last_literal() {
+	let ir = root_propagation_program(
+		r#"
+		var bool: a;
+		var bool: b;
+		constraint fzn_bool_clause([a, b, b], []);
+		constraint fzn_bool_clause([], [a]);
+		constraint fzn_bool_clause([b], [b]);
+		solve satisfy;
+		"#,
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_propagation();
+	interpreter.run().unwrap();
+	let b = interpreter.nanozinc().declarations()[1].upgrade().unwrap();
+	assert!(!b.as_bool_var().is_fixed());
+	interpreter.finalise_propagation().unwrap();
+	assert_eq!(b.fix().unwrap(), Value::from(true));
+	let printed = interpreter.nanozinc_mut().print(&ir);
+	assert!(!printed.contains("constraint fzn_bool_clause"), "{printed}");
+}
+
+#[test]
+fn boolean_clause_propagation_rejects_an_empty_clause() {
+	let ir = root_propagation_program("constraint fzn_bool_clause([], []); solve satisfy;");
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_propagation();
+	assert_eq!(
+		interpreter.run().unwrap_err().kind,
+		crate::RuntimeErrorKind::ConstraintFalse
+	);
 }

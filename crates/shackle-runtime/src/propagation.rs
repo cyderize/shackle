@@ -1,4 +1,4 @@
-//! Propagation rules for unconditional integer constraints.
+//! Propagation rules for unconditional integer and Boolean constraints.
 
 use std::{collections::VecDeque, iter::once};
 
@@ -20,11 +20,12 @@ enum Relation {
 		equality: bool,
 	},
 	Membership(Value),
+	Clause(Vec<bool>),
 	Constant(bool),
 }
 
 pub(crate) struct Visit {
-	pub(crate) reductions: Vec<(usize, Value)>,
+	reductions: Vec<(usize, Value)>,
 	entailed: bool,
 }
 
@@ -57,6 +58,7 @@ impl Rule {
 					_ => None,
 				}
 			}
+			("bool_clause", [positive, negative]) => Self::clause(positive, negative),
 			_ => None,
 		}
 	}
@@ -110,6 +112,48 @@ impl Rule {
 		&self.variables
 	}
 
+	fn clause(positive: &Value, negative: &Value) -> Option<Self> {
+		let (DataView::Seq(positive), DataView::Seq(negative)) =
+			(positive.deref(), negative.deref())
+		else {
+			return None;
+		};
+		let mut variables = Vec::new();
+		let mut polarities = Vec::new();
+		let mut seen = FxHashMap::default();
+		let mut tautology = false;
+		for (literals, polarity) in [(positive, true), (negative, false)] {
+			for literal in literals.iter() {
+				match literal.deref() {
+					DataView::Int(IntVal::Int(value @ (0 | 1))) => {
+						tautology |= value == i64::from(polarity);
+					}
+					DataView::BoolVar(_) => {
+						let identity = literal.identity_key();
+						if let Some(previous) = seen.get(&identity) {
+							tautology |= *previous != polarity;
+						} else {
+							let _ = seen.insert(identity, polarity);
+							variables.push(literal.clone());
+							polarities.push(polarity);
+						}
+					}
+					_ => return None,
+				}
+			}
+		}
+		if tautology {
+			return Some(Self {
+				variables: Vec::new(),
+				relation: Relation::Constant(true),
+			});
+		}
+		Some(Self {
+			variables,
+			relation: Relation::Clause(polarities),
+		})
+	}
+
 	pub(crate) fn visit(&self) -> Result<Visit, RuntimeErrorKind> {
 		match &self.relation {
 			Relation::Constant(true) => Ok(Visit {
@@ -122,11 +166,43 @@ impl Rule {
 				// The intersection establishes membership if it succeeds.
 				entailed: true,
 			}),
+			Relation::Clause(polarities) => self.visit_clause(polarities),
 			Relation::Linear {
 				coefficients,
 				bound,
 				equality,
 			} => self.visit_linear(coefficients, *bound, *equality),
+		}
+	}
+
+	fn visit_clause(&self, polarities: &[bool]) -> Result<Visit, RuntimeErrorKind> {
+		let mut unresolved = 0;
+		let mut remaining = (0, false);
+		for (index, (variable, &polarity)) in self.variables.iter().zip(polarities).enumerate() {
+			match variable.as_bool_var().domain() {
+				Some(value) if value == polarity => {
+					return Ok(Visit {
+						reductions: Vec::new(),
+						entailed: true,
+					});
+				}
+				Some(_) => {}
+				None => {
+					unresolved += 1;
+					remaining = (index, polarity);
+				}
+			}
+		}
+		match unresolved {
+			0 => Err(RuntimeErrorKind::ConstraintFalse),
+			1 => Ok(Visit {
+				reductions: vec![(remaining.0, Value::from(remaining.1))],
+				entailed: true,
+			}),
+			_ => Ok(Visit {
+				reductions: Vec::new(),
+				entailed: false,
+			}),
 		}
 	}
 

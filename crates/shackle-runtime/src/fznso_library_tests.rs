@@ -247,3 +247,90 @@ fn boolean_equality_reaches_registry_clauses_without_bridge_translation() {
 			>= 2
 	);
 }
+
+fn root_propagation_program(constraints: &str) -> shackle_ir::Program {
+	let db = database(format!(
+		r#"
+		include "fzn_int_lin_le.mzn";
+		include "fzn_int_lin_eq.mzn";
+		include "fzn_int_in.mzn";
+		{constraints}
+		"#
+	));
+	shackle_ir::Program::lower_from_mir(&db)
+}
+
+#[test]
+fn root_propagation_narrows_at_posting_and_retains_the_domain_on_removal() {
+	let ir = root_propagation_program(
+		"var 1..10: x; constraint fzn_int_lin_le([1, -1], [x, 5], -1); solve satisfy;",
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_root_propagation();
+	interpreter.run().unwrap();
+
+	let declaration = interpreter.nanozinc().declarations()[0].clone();
+	let x = declaration.upgrade().unwrap();
+	assert_eq!(
+		crate::builtin::eval_builtin(&mut interpreter, shackle_ir::Builtin::UpperBound(x)).unwrap(),
+		Value::from(4)
+	);
+
+	interpreter.finalise_root_propagation().unwrap();
+	assert!(declaration.is_alive());
+	let printed = interpreter.nanozinc_mut().print(&ir);
+	assert!(printed.contains("var 1..4: _X_INTRODUCED_0"), "{printed}");
+	assert!(!printed.contains("constraint fzn_int_lin_le"), "{printed}");
+}
+
+#[test]
+fn root_propagation_preserves_holes_and_signed_bounds() {
+	let ir = root_propagation_program(
+		"var -8..8: x; constraint fzn_int_in(x, {-7, -5, -3, -1, 1});
+		constraint fzn_int_lin_le([2], [x], -3);
+		constraint fzn_int_lin_le([-2], [x], 9); solve satisfy;",
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.run().unwrap();
+	interpreter.finalise_root_propagation().unwrap();
+	let x = interpreter.nanozinc().declarations()[0].upgrade().unwrap();
+	assert_eq!(x.fix().unwrap(), Value::from(-3));
+}
+
+#[test]
+fn root_propagation_detects_non_divisible_unary_equality() {
+	let ir = root_propagation_program(
+		"var 1..10: x; constraint fzn_int_lin_eq([2], [x], 3); solve satisfy;",
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_root_propagation();
+	assert_eq!(
+		interpreter.run().unwrap_err().kind,
+		crate::RuntimeErrorKind::ConstraintFalse
+	);
+	let x = interpreter.nanozinc().declarations()[0].upgrade().unwrap();
+	assert_eq!(
+		crate::builtin::eval_builtin(&mut interpreter, shackle_ir::Builtin::UpperBound(x)).unwrap(),
+		Value::from(10)
+	);
+}
+
+#[test]
+fn root_propagation_combines_repeated_variables_and_keeps_non_unary_calls() {
+	let ir = root_propagation_program(
+		"var 1..10: x; var 1..10: y;
+		constraint fzn_int_lin_le([1, 1], [x, y], 10);
+		constraint fzn_int_lin_le([1, -1, 1], [y, y, x], 4); solve satisfy;",
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.run().unwrap();
+	interpreter.finalise_root_propagation().unwrap();
+	let printed = interpreter.nanozinc_mut().print(&ir);
+	assert!(printed.contains("var 1..4:"), "{printed}");
+	assert!(printed.contains("var 1..10:"), "{printed}");
+	assert_eq!(
+		printed.matches("constraint fzn_int_lin_le").count(),
+		1,
+		"{printed}"
+	);
+}

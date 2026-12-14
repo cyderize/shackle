@@ -50,6 +50,9 @@ pub enum RuntimeErrorKind {
 	/// No call is active for single-step execution.
 	#[error("Cannot step without an active call frame")]
 	NoActiveCallFrame,
+	/// Finalisation requires all calls and pending scopes to have returned.
+	#[error("Cannot finalise propagation while evaluating a call")]
+	PropagationWhileEvaluating,
 	/// The program explicitly aborted.
 	#[error("Abort: {0}")]
 	Abort(String),

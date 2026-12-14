@@ -392,7 +392,12 @@ impl Value {
 
 	/// Compare the underlying representation, without following variable aliases.
 	pub(crate) fn same_identity(&self, other: &Value) -> bool {
-		self.raw == other.raw
+		self.identity_key() == other.identity_key()
+	}
+
+	/// Hash key for an identity comparison, valid while the value is retained.
+	pub(crate) fn identity_key(&self) -> u64 {
+		self.raw.get()
 	}
 
 	fn new_box(init: impl Initializer<ValueStorage>) -> Value {

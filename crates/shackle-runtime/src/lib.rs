@@ -3,6 +3,7 @@ pub mod builtin;
 pub mod comprehension;
 pub mod error;
 pub mod nanozinc;
+mod propagation;
 pub mod stack;
 pub mod value;
 use std::{
@@ -61,6 +62,7 @@ pub struct Interpreter<'a> {
 	stack: Stack,
 	comprehensions: ComprehensionState,
 	nanozinc: NanoZinc,
+	root_propagation: bool,
 	output: Box<dyn IoStreams + 'a>,
 	bound_inputs: Vec<bool>,
 	started: bool,
@@ -124,6 +126,7 @@ impl<'a> Interpreter<'a> {
 			stack: Stack::new(program.global_slot_count),
 			comprehensions: ComprehensionState::default(),
 			nanozinc: NanoZinc::default(),
+			root_propagation: false,
 			output: Box::new(outputs),
 			bound_inputs: vec![false; program.inputs.len()],
 			started: false,
@@ -195,6 +198,35 @@ impl<'a> Interpreter<'a> {
 	/// Get a mutable reference to the NanoZinc model
 	pub fn nanozinc_mut(&mut self) -> &mut NanoZinc {
 		&mut self.nanozinc
+	}
+
+	/// Enable direct propagation for supported unary integer root constraints.
+	///
+	/// Call this during model construction. Finalise the model explicitly with
+	/// [`Self::finalise_root_propagation`] before handing it to a solver.
+	pub fn enable_root_propagation(&mut self) {
+		self.root_propagation = true;
+	}
+
+	/// Propagate and remove supported unary integer root constraints after evaluation.
+	pub fn finalise_root_propagation(&mut self) -> Result<(), RuntimeError> {
+		if self.state == InterpreterState::Aborted {
+			return Err(RuntimeError::already_aborted());
+		}
+		if self.call_frame_count() != 0 || self.nanozinc.has_pending() {
+			return Err(RuntimeError {
+				kind: RuntimeErrorKind::PropagationWhileEvaluating,
+				stack_trace: Vec::new(),
+			});
+		}
+		if let Err(kind) = self.nanozinc.finalise_root_propagation(self.program) {
+			self.state = InterpreterState::Aborted;
+			return Err(RuntimeError {
+				kind,
+				stack_trace: Vec::new(),
+			});
+		}
+		Ok(())
 	}
 
 	/// Get the number of call frames on the call stack
@@ -484,6 +516,9 @@ impl<'a> Interpreter<'a> {
 							annotations,
 							c.kind == shackle_ir::CallType::Delayed,
 						);
+						if self.root_propagation {
+							self.nanozinc.propagate_pending_root(self.program)?;
+						}
 					}
 					shackle_ir::CallType::Function => {
 						let arguments: Vec<_> =

@@ -10,16 +10,21 @@ use std::{
 	},
 };
 
+use rangelist::IntervalIterator;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::{DataView, Value, value::WeakValue};
+use crate::{
+	DataView, RuntimeErrorKind, Value,
+	propagation::{self, Restriction},
+	value::{INT_SET_INF, WeakValue},
+};
 
 /// A NanoZinc model with weak variable declarations and model-owned root Booleans.
 #[derive(Debug, Default)]
 pub struct NanoZinc {
 	declarations: Vec<WeakValue>,
 	roots: Vec<Value>,
-	retained_domains: Vec<Value>,
+	retained_domains: FxHashMap<u64, Value>,
 	next_id: AtomicU64,
 	next_constraint_id: u64,
 	pending: Vec<PendingNanoZinc>,
@@ -36,13 +41,14 @@ impl NanoZinc {
 			self.declarations.contains(&variable.downgrade()),
 			"domain root must be a variable in this model"
 		);
-		if !self
+		self.retain_declared_domain(variable);
+	}
+
+	fn retain_declared_domain(&mut self, variable: &Value) {
+		let _ = self
 			.retained_domains
-			.iter()
-			.any(|input| input.same_identity(variable))
-		{
-			self.retained_domains.push(variable.clone());
-		}
+			.entry(variable.identity_key())
+			.or_insert_with(|| variable.clone());
 	}
 
 	/// Release a domain root once the restrictions it represents are redundant.
@@ -50,15 +56,17 @@ impl NanoZinc {
 	/// The caller is responsible for proving redundancy without relying on the
 	/// restrictions being removed. Returns whether a root was present.
 	pub fn release_domain(&mut self, variable: &Value) -> bool {
-		let Some(index) = self
-			.retained_domains
-			.iter()
-			.position(|input| input.same_identity(variable))
-		else {
-			return false;
-		};
-		let _ = self.retained_domains.remove(index);
-		true
+		self.retained_domains
+			.remove(&variable.identity_key())
+			.is_some()
+	}
+
+	fn declares(&self, id: u64, variable: &Value) -> bool {
+		// Each allocated variable ID is appended to declarations, including expired entries.
+		usize::try_from(id)
+			.ok()
+			.and_then(|index| self.declarations.get(index))
+			.is_some_and(|declared| *declared == variable.downgrade())
 	}
 
 	/// Add a fresh boolean variable to the NanoZinc
@@ -149,6 +157,85 @@ impl NanoZinc {
 				is_delayed,
 			},
 		});
+	}
+
+	pub(crate) fn propagate_pending_root(
+		&self,
+		program: &shackle_ir::Program,
+	) -> Result<(), RuntimeErrorKind> {
+		if let Some(pending) = self.pending.last().filter(|pending| pending.is_root)
+			&& let Some(entry) = pending.constraints.last()
+		{
+			let _ = self.propagate_root_call(program, &entry.call)?;
+		}
+		Ok(())
+	}
+
+	pub(crate) fn finalise_root_propagation(
+		&mut self,
+		program: &shackle_ir::Program,
+	) -> Result<(), RuntimeErrorKind> {
+		let groups: Vec<_> = self
+			.roots
+			.iter()
+			.filter_map(Value::defining_constraints)
+			.collect();
+		for group in groups {
+			let mut entailed = FxHashSet::default();
+			for entry in group.occurrences() {
+				match self.propagate_root_call(program, &entry.call)? {
+					RootEntailment::Unsupported => {}
+					RootEntailment::Tautology => {
+						let _ = entailed.insert(entry.id);
+					}
+					RootEntailment::Retain(variable) => {
+						self.retain_declared_domain(&variable);
+						let _ = entailed.insert(entry.id);
+					}
+				}
+			}
+			group.remove_occurrences(&entailed);
+		}
+		Ok(())
+	}
+
+	fn propagate_root_call(
+		&self,
+		program: &shackle_ir::Program,
+		call: &Constraint,
+	) -> Result<RootEntailment, RuntimeErrorKind> {
+		match propagation::restriction(program, call) {
+			None => Ok(RootEntailment::Unsupported),
+			Some(Restriction::True) => Ok(RootEntailment::Tautology),
+			Some(Restriction::False) => Err(RuntimeErrorKind::ConstraintFalse),
+			Some(Restriction::Domain { variable, allowed }) => {
+				let id = variable.as_int_var().ident();
+				if !self.declares(id, &variable) {
+					return Ok(RootEntailment::Unsupported);
+				}
+				let _ = Self::intersect_int_domain(&variable, &allowed)?;
+				Ok(RootEntailment::Retain(variable))
+			}
+		}
+	}
+
+	fn intersect_int_domain(
+		variable: &Value,
+		allowed: &Value,
+	) -> Result<Option<(Option<Value>, Value)>, RuntimeErrorKind> {
+		let mut variable = variable.as_int_var();
+		let previous = variable.domain();
+		let domain = previous.as_ref().unwrap_or(&INT_SET_INF).as_int_set();
+		let narrowed: Value = domain.intersect(&allowed.as_int_set());
+		let narrowed_set = narrowed.as_int_set();
+		if narrowed_set.intervals().next().is_none() {
+			return Err(RuntimeErrorKind::ConstraintFalse);
+		}
+		if domain == narrowed_set {
+			return Ok(None);
+		}
+		variable.set_domain(narrowed.clone());
+		Ok(Some((previous, narrowed)))
 	}
 
 	/// Push a new pending NanoZinc context onto the stack
@@ -587,6 +674,12 @@ pub struct Constraint<T = Value> {
 	pub is_delayed: bool,
 }
 
+enum RootEntailment {
+	Unsupported,
+	Tautology,
+	Retain(Value),
+}
+
 /// Identity of a constraint occurrence within a NanoZinc model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ConstraintId(u64);
@@ -889,6 +982,26 @@ impl DefiningConstraints {
 			output.install_definitions(self);
 		}
 		drop(old);
+	}
+
+	fn remove_occurrences(&self, ids: &FxHashSet<ConstraintId>) {
+		if ids.is_empty() {
+			return;
+		}
+		let removed = {
+			let mut state = self.live_group().state.lock().unwrap();
+			let (kept, removed): (Vec<_>, Vec<_>) = std::mem::take(&mut state.constraints)
+				.into_iter()
+				.partition(|entry| !ids.contains(&entry.id));
+			state.constraint_indices = kept
+				.iter()
+				.enumerate()
+				.map(|(index, entry)| (entry.id, index))
+				.collect();
+			state.constraints = kept;
+			removed
+		};
+		drop(removed);
 	}
 }
 
@@ -1312,9 +1425,9 @@ mod tests {
 		model.push_pending();
 		let values = [
 			model.add_var_bool(true),
-			model.add_var_int(crate::value::INT_SET_INF.clone(), true),
+			model.add_var_int(INT_SET_INF.clone(), true),
 			model.add_var_float(crate::value::FLOAT_SET_INF.clone(), true),
-			model.add_var_set_of_int(crate::value::INT_SET_INF.clone(), true),
+			model.add_var_set_of_int(INT_SET_INF.clone(), true),
 		];
 		let weak: Vec<_> = values.iter().map(Value::downgrade).collect();
 		let function = shackle_ir::FunctionId::new(1);

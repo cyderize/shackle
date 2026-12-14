@@ -392,3 +392,118 @@ fn root_propagation_uses_finite_residuals_with_an_unbounded_variable() {
 	assert_eq!(set.lower_bound(), crate::IntVal::InfNeg);
 	assert_eq!(set.upper_bound(), 3.into());
 }
+
+#[test]
+fn shared_propagation_follows_caller_bounds_back_to_inputs() {
+	let ir = root_propagation_program(
+		r#"
+		function var int: increment(var int: x) :: promise_total = let {
+			var 2..11: y;
+			constraint fzn_int_lin_eq([1, -1], [y, x], 1);
+		} in y;
+		var 1..10: x;
+		var int: y = increment(x);
+		constraint fzn_int_lin_le([1], [y], 5);
+		solve satisfy;
+		"#,
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_propagation();
+	interpreter.run().unwrap();
+	let x = interpreter.nanozinc().declarations()[0].upgrade().unwrap();
+	assert_eq!(
+		x.as_int_var().domain().unwrap().as_int_set().upper_bound(),
+		10.into()
+	);
+
+	interpreter.finalise_propagation().unwrap();
+	assert_eq!(
+		x.as_int_var().domain().unwrap().as_int_set().upper_bound(),
+		4.into()
+	);
+	let printed = interpreter.nanozinc_mut().print(&ir);
+	assert!(printed.contains("constraint fzn_int_lin_eq"), "{printed}");
+	assert!(!printed.contains("constraint fzn_int_lin_le"), "{printed}");
+}
+
+#[test]
+fn shared_propagation_removes_entailed_constraints_on_group_members() {
+	let ir = root_propagation_program(
+		r#"
+		function var int: make() :: promise_total = let {
+			var 1..5: a;
+			constraint fzn_int_lin_le([1], [a], 2);
+		} in a;
+		var int: x :: output = make();
+		solve satisfy;
+		"#,
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_propagation();
+	interpreter.run().unwrap();
+	let x = interpreter.nanozinc().declarations()[0].upgrade().unwrap();
+	let group = x.defining_constraints().unwrap();
+	assert_eq!(group.constraints().count(), 1);
+	assert_eq!(
+		x.as_int_var().domain().unwrap().as_int_set().upper_bound(),
+		2.into()
+	);
+
+	interpreter.finalise_propagation().unwrap();
+	assert_eq!(group.constraints().count(), 0);
+	assert_eq!(group.outputs().len(), 1);
+}
+
+#[test]
+fn shared_propagation_keeps_entailed_constraints_with_external_proof_inputs() {
+	let ir = root_propagation_program(
+		r#"
+		function var int: sum_of(var int: x, var int: z) :: promise_total = let {
+			var 0..4: a;
+			constraint fzn_int_lin_eq([1, -1, -1], [a, x, z], 0);
+		} in a;
+		function var int: increment(var int: x) :: promise_total = let {
+			var 1..5: y;
+			constraint fzn_int_lin_eq([1, -1], [y, x], 1);
+		} in y;
+		var 0..2: x;
+		var 0..2: z;
+		var int: a = sum_of(x, z);
+		var int: r = increment(a);
+		constraint fzn_int_lin_eq([1], [r], 3);
+		solve satisfy;
+		"#,
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_propagation();
+	interpreter.run().unwrap();
+	interpreter.finalise_propagation().unwrap();
+	let printed = interpreter.nanozinc_mut().print(&ir);
+	assert!(printed.contains("var 2..2:"), "{printed}");
+	assert_eq!(
+		printed.matches("constraint fzn_int_lin_eq").count(),
+		2,
+		"{printed}"
+	);
+}
+
+#[test]
+fn shared_propagation_in_delayed_captures_is_visible_to_later_bodies() {
+	let ir = root_propagation_program(
+		r#"
+		predicate observed(int: value);
+		predicate narrow(var int: x) :: mzn_delayed = fzn_int_lin_le([1], [x], 4);
+		predicate observe(var int: x) :: mzn_delayed = observed(ub(x));
+		var 1..10: x;
+		constraint narrow(x);
+		constraint observe(x);
+		solve satisfy;
+		"#,
+	);
+	let mut interpreter = interpreter(&ir);
+	interpreter.enable_propagation();
+	interpreter.run().unwrap();
+	interpreter.evaluate_delayed_constraints().unwrap();
+	let printed = interpreter.nanozinc_mut().print(&ir);
+	assert!(printed.contains("constraint observed(4)"), "{printed}");
+}

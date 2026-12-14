@@ -159,11 +159,15 @@ impl NanoZinc {
 		});
 	}
 
-	pub(crate) fn propagate_pending_root(
+	pub(crate) fn propagate_pending(
 		&self,
 		program: &shackle_ir::Program,
+		include_definitions: bool,
 	) -> Result<(), RuntimeErrorKind> {
-		if let Some(pending) = self.pending.last().filter(|pending| pending.is_root)
+		if let Some(pending) = self
+			.pending
+			.last()
+			.filter(|pending| pending.is_root || include_definitions)
 			&& let Some(entry) = pending.constraints.last()
 			&& let Some(rule) = self.propagation_rule(program, &entry.call)
 		{
@@ -174,19 +178,32 @@ impl NanoZinc {
 		Ok(())
 	}
 
-	pub(crate) fn finalise_root_propagation(
+	pub(crate) fn finalise_propagation(
 		&mut self,
 		program: &shackle_ir::Program,
+		include_definitions: bool,
 	) -> Result<(), RuntimeErrorKind> {
-		let groups: Vec<_> = self
+		let roots: Vec<_> = self
 			.roots
 			.iter()
 			.filter_map(Value::defining_constraints)
 			.collect();
+		let root_groups: FxHashSet<_> = roots
+			.iter()
+			.map(|root| Arc::as_ptr(root.live_group()))
+			.collect();
+		let owners = if include_definitions {
+			self.committed_owners()
+		} else {
+			roots
+				.into_iter()
+				.map(|group| ConstraintOwner::new(group, None))
+				.collect()
+		};
 		let mut rules = Vec::new();
 		let mut locations = Vec::new();
-		for (group_index, group) in groups.iter().enumerate() {
-			for entry in group.occurrences() {
+		for (group_index, owner) in owners.iter().enumerate() {
+			for entry in &owner.constraints {
 				if let Some(rule) = self.propagation_rule(program, &entry.call) {
 					rules.push(rule);
 					locations.push((group_index, entry.id));
@@ -194,18 +211,33 @@ impl NanoZinc {
 			}
 		}
 		let entailed = propagation::drain(&rules, Self::apply_reduction)?;
-		let mut removals = vec![FxHashSet::default(); groups.len()];
+		let mut removals = vec![FxHashSet::default(); owners.len()];
+		let member_ids: Vec<FxHashSet<_>> = owners
+			.iter()
+			.map(|owner| owner.outputs.iter().map(Value::identity_key).collect())
+			.collect();
 		for ((rule, (group, id)), entailed) in rules.iter().zip(locations).zip(entailed) {
-			if entailed {
+			if !entailed {
+				continue;
+			}
+			let is_root = root_groups.contains(&Arc::as_ptr(owners[group].group.live_group()));
+			if is_root {
 				for variable in rule.variables() {
 					self.retain_declared_domain(variable);
 				}
-				let _ = removals[group].insert(id);
+			} else if rule
+				.variables()
+				.iter()
+				.any(|variable| !member_ids[group].contains(&variable.identity_key()))
+			{
+				// The record may own the last reference to an external proof input.
+				continue;
 			}
+			let _ = removals[group].insert(id);
 		}
 		drop(rules);
-		for (group, ids) in groups.iter().zip(removals) {
-			group.remove_occurrences(&ids);
+		for (owner, ids) in owners.into_iter().zip(removals) {
+			owner.group.remove_occurrences(&ids);
 		}
 		Ok(())
 	}
@@ -336,7 +368,14 @@ impl NanoZinc {
 		completed
 	}
 
-	pub(crate) fn delayed_owners(&self) -> Vec<DelayedOwner> {
+	pub(crate) fn delayed_owners(&self) -> Vec<ConstraintOwner> {
+		self.committed_owners()
+			.into_iter()
+			.filter(|owner| owner.constraints.iter().any(|entry| entry.call.is_delayed))
+			.collect()
+	}
+
+	fn committed_owners(&self) -> Vec<ConstraintOwner> {
 		let mut todo = self
 			.declarations
 			.iter()
@@ -385,9 +424,8 @@ impl NanoZinc {
 			if !groups.insert(ptr) {
 				continue;
 			}
-			owners.push(DelayedOwner::new(group, &mut todo));
+			owners.push(ConstraintOwner::new(group, Some(&mut todo)));
 		}
-		owners.retain(|owner| owner.constraints.iter().any(|entry| entry.call.is_delayed));
 		owners
 	}
 
@@ -407,7 +445,7 @@ impl NanoZinc {
 
 	pub(crate) fn commit_delayed_owner(
 		&mut self,
-		owner: DelayedOwner,
+		owner: ConstraintOwner,
 		replacements: &[ConstraintOccurrence],
 		outputs: &FxHashSet<Value>,
 	) {
@@ -1143,28 +1181,30 @@ pub(crate) struct PendingNanoZinc {
 	pub(crate) constraints: Vec<ConstraintOccurrence>,
 }
 
-/// A retained snapshot of one owner for one delayed-evaluation round.
-pub(crate) struct DelayedOwner {
+/// An owned snapshot of a committed constraint group.
+pub(crate) struct ConstraintOwner {
 	group: DefiningConstraints,
 	pub(crate) constraints: Vec<ConstraintOccurrence>,
 	pub(crate) outputs: FxHashSet<Value>,
 }
 
-impl DelayedOwner {
-	fn new(group: DefiningConstraints, todo: &mut Vec<Value>) -> Self {
+impl ConstraintOwner {
+	fn new(group: DefiningConstraints, todo: Option<&mut Vec<Value>>) -> Self {
 		let outputs = group.outputs();
 		let constraints: Vec<_> = group.occurrences().collect();
-		todo.extend(outputs.iter().cloned());
-		todo.extend(group.retained_inputs());
-		for entry in &constraints {
-			let constraint = &entry.call;
-			todo.extend(
-				constraint
-					.arguments
-					.iter()
-					.chain(&constraint.annotations)
-					.cloned(),
-			);
+		if let Some(todo) = todo {
+			todo.extend(outputs.iter().cloned());
+			todo.extend(group.retained_inputs());
+			for entry in &constraints {
+				let constraint = &entry.call;
+				todo.extend(
+					constraint
+						.arguments
+						.iter()
+						.chain(&constraint.annotations)
+						.cloned(),
+				);
+			}
 		}
 		Self {
 			group,

@@ -53,6 +53,13 @@ impl Address {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PropagationMode {
+	Disabled,
+	Roots,
+	All,
+}
+
 /// The interpreter for the Shackle IR
 #[derive(Debug)]
 pub struct Interpreter<'a> {
@@ -62,7 +69,7 @@ pub struct Interpreter<'a> {
 	stack: Stack,
 	comprehensions: ComprehensionState,
 	nanozinc: NanoZinc,
-	root_propagation: bool,
+	propagation: PropagationMode,
 	output: Box<dyn IoStreams + 'a>,
 	bound_inputs: Vec<bool>,
 	started: bool,
@@ -126,7 +133,7 @@ impl<'a> Interpreter<'a> {
 			stack: Stack::new(program.global_slot_count),
 			comprehensions: ComprehensionState::default(),
 			nanozinc: NanoZinc::default(),
-			root_propagation: false,
+			propagation: PropagationMode::Disabled,
 			output: Box::new(outputs),
 			bound_inputs: vec![false; program.inputs.len()],
 			started: false,
@@ -205,13 +212,33 @@ impl<'a> Interpreter<'a> {
 	/// Call this during model construction. Finalise the model explicitly with
 	/// [`Self::finalise_root_propagation`] before handing it to a solver.
 	pub fn enable_root_propagation(&mut self) {
-		self.root_propagation = true;
+		self.propagation = PropagationMode::Roots;
 	}
 
 	/// Propagate supported integer root constraints to a fixpoint after evaluation.
 	///
 	/// Remove entailed occurrences after retaining their domain restrictions.
 	pub fn finalise_root_propagation(&mut self) -> Result<(), RuntimeError> {
+		self.finalise_propagation_mode(false)
+	}
+
+	/// Enable immediate propagation of supported integer constraints in all posting scopes.
+	///
+	/// Each supported post runs only its own propagator. Call [`Self::finalise_propagation`]
+	/// after evaluation to process transitive deductions.
+	pub fn enable_propagation(&mut self) {
+		self.propagation = PropagationMode::All;
+	}
+
+	/// Propagate supported integer constraints in root and shared definition groups.
+	///
+	/// Call between evaluations or delayed batches. Shared defining constraints
+	/// with external proof inputs are retained.
+	pub fn finalise_propagation(&mut self) -> Result<(), RuntimeError> {
+		self.finalise_propagation_mode(true)
+	}
+
+	fn finalise_propagation_mode(&mut self, include_definitions: bool) -> Result<(), RuntimeError> {
 		if self.state == InterpreterState::Aborted {
 			return Err(RuntimeError::already_aborted());
 		}
@@ -221,7 +248,10 @@ impl<'a> Interpreter<'a> {
 				stack_trace: Vec::new(),
 			});
 		}
-		if let Err(kind) = self.nanozinc.finalise_root_propagation(self.program) {
+		if let Err(kind) = self
+			.nanozinc
+			.finalise_propagation(self.program, include_definitions)
+		{
 			self.state = InterpreterState::Aborted;
 			return Err(RuntimeError {
 				kind,
@@ -518,8 +548,11 @@ impl<'a> Interpreter<'a> {
 							annotations,
 							c.kind == shackle_ir::CallType::Delayed,
 						);
-						if self.root_propagation {
-							self.nanozinc.propagate_pending_root(self.program)?;
+						if self.propagation != PropagationMode::Disabled {
+							self.nanozinc.propagate_pending(
+								self.program,
+								self.propagation == PropagationMode::All,
+							)?;
 						}
 					}
 					shackle_ir::CallType::Function => {
